@@ -1,381 +1,949 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { initSimulation, simulationStep, TRACK_POINTS, TRACK_WIDTH, MAX_SENSOR_RANGE } from '../utils/sensorPhysics'
+import * as THREE from 'three'
+import { initSimulation, simulationStep, TRACK_POINTS, TRACK_WIDTH, MAX_SENSOR_RANGE, TRACK_LENGTH_PX, getTrackState } from '../utils/sensorPhysics'
+import { buildF1CarMesh, disposeObjectTree } from './race/f1Builder'
 
-let cachedTrackCanvas = null;
-const drawCachedTrack = (ctx) => {
-  if (!cachedTrackCanvas) {
-    cachedTrackCanvas = document.createElement('canvas');
-    cachedTrackCanvas.width = 1020;
-    cachedTrackCanvas.height = 800;
-    const offCtx = cachedTrackCanvas.getContext('2d');
-    
-    offCtx.translate(100, 100);
-    // Transparent background - blends seamlessly with page
-    offCtx.clearRect(-100, -100, 1020, 800);
-    
-    // Guard rails
-    offCtx.strokeStyle = 'rgba(255,255,255,0.12)';
-    offCtx.lineWidth = TRACK_WIDTH * 2 + 10;
-    offCtx.lineCap = 'round';
-    offCtx.lineJoin = 'round';
-    offCtx.beginPath();
-    TRACK_POINTS.forEach((p, i) => { if(i === 0) offCtx.moveTo(p.x, p.y); else offCtx.lineTo(p.x, p.y); });
-    offCtx.closePath();
-    offCtx.stroke();
+const LV_SCALE = 0.28
+const LAP_COMPLETION_DIST_PX = TRACK_LENGTH_PX * 0.98
 
-    // Red-white curbs
-    offCtx.strokeStyle = '#ff2d55';
-    offCtx.lineWidth = TRACK_WIDTH * 2 + 4;
-    offCtx.setLineDash([10, 10]);
-    offCtx.stroke();
-    offCtx.strokeStyle = '#ffffff';
-    offCtx.lineDashOffset = 10;
-    offCtx.stroke();
-    offCtx.setLineDash([]);
-    offCtx.lineDashOffset = 0;
-
-    // Track asphalt
-    offCtx.strokeStyle = '#18181c';
-    offCtx.lineWidth = TRACK_WIDTH * 2;
-    offCtx.stroke();
-    
-    // Racing line (Center dashed)
-    offCtx.strokeStyle = 'rgba(255,255,255,0.1)';
-    offCtx.lineWidth = 2;
-    offCtx.setLineDash([12, 12]);
-    offCtx.stroke();
-    offCtx.setLineDash([]);
+function getAgentLapProgress(car) {
+  if (!car) return 0
+  if (car.completed || car.status === 'COMPLETED') return 1
+  const dist = car.distanceTravelled || 0
+  return Math.max(0, Math.min(0.994, dist / LAP_COMPLETION_DIST_PX))
+}
+const LV_BOUNDS = (() => {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+  for (let i = 0; i < TRACK_POINTS.length; i++) {
+    const p = TRACK_POINTS[i]
+    if (p.x < minX) minX = p.x
+    if (p.x > maxX) maxX = p.x
+    if (p.y < minY) minY = p.y
+    if (p.y > maxY) maxY = p.y
   }
-  ctx.drawImage(cachedTrackCanvas, -100, -100);
-};
+  const midX = (minX + maxX) * 0.5
+  const midY = (minY + maxY) * 0.5
+  const halfW = ((maxX - minX) * 0.5 + TRACK_WIDTH * 1.9) * LV_SCALE
+  const halfD = ((maxY - minY) * 0.5 + TRACK_WIDTH * 1.9) * LV_SCALE
+  return { midX, midY, halfW, halfD }
+})()
 
-// Recognizable top-down Formula 1 silhouette
-const drawF1Car = (ctx, car, isSelected, isBest, currentZoom) => {
-  ctx.save();
-  ctx.translate(car.carX, car.carY);
-  ctx.rotate(car.heading);
+function getLVElevation(progress) {
+  const p = ((progress % 1) + 1) % 1
+  return Math.sin(p * Math.PI * 4) * 1.65 + Math.cos(p * Math.PI * 6) * 0.8
+}
 
-  const isCrashed = car.status === 'CRASHED' || car.crashed;
-  const isFailed = car.status === 'FAILED';
-  const isCompleted = car.completed || car.status === 'COMPLETED';
+function toLV3D(x, y, progress, yOff = 0) {
+  return [
+    (x - LV_BOUNDS.midX) * LV_SCALE,
+    getLVElevation(progress) + yOff,
+    (y - LV_BOUNDS.midY) * LV_SCALE,
+  ]
+}
 
-  // Livery color palette
-  let bodyColor = 'rgba(140, 160, 185, 0.45)';
-  let accentColor = 'rgba(200, 220, 240, 0.7)';
-  
-  if (isCrashed) {
-    bodyColor = '#ff2d55';
-    accentColor = '#ff6b8b';
-  } else if (isFailed) {
-    bodyColor = '#ff9500';
-    accentColor = '#ffcc00';
-  } else if (isCompleted) {
-    bodyColor = '#00ff88';
-    accentColor = '#70ffb0';
-  } else if (isBest) {
-    bodyColor = '#00d4ff';
-    accentColor = '#ffffff';
-  } else if (isSelected) {
-    bodyColor = '#b388ff';
-    accentColor = '#ffffff';
+function createLVKerbTexture() {
+  const c = document.createElement('canvas')
+  c.width = 32
+  c.height = 64
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = '#e10600'
+  ctx.fillRect(0, 0, 32, 32)
+  ctx.fillStyle = '#f1f5f9'
+  ctx.fillRect(0, 32, 32, 32)
+  const tex = new THREE.CanvasTexture(c)
+  tex.wrapS = THREE.RepeatWrapping
+  tex.wrapT = THREE.RepeatWrapping
+  tex.colorSpace = THREE.SRGBColorSpace
+  return tex
+}
+
+function createLVAsphaltTexture() {
+  const c = document.createElement('canvas')
+  c.width = 128
+  c.height = 128
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = '#1e2434'
+  ctx.fillRect(0, 0, 128, 128)
+  for (let i = 0; i < 800; i++) {
+    const x = (i * 53) % 128
+    const y = (i * 97) % 128
+    const v = 24 + ((i * 19) % 20)
+    ctx.fillStyle = `rgb(${v},${v + 3},${v + 8})`
+    ctx.fillRect(x, y, 2, 2)
   }
+  ctx.fillStyle = 'rgba(255,255,255,0.55)'
+  ctx.fillRect(3, 0, 3, 128)
+  ctx.fillRect(122, 0, 3, 128)
+  ctx.fillStyle = 'rgba(255,255,255,0.28)'
+  ctx.fillRect(63, 12, 2, 44)
+  ctx.fillRect(63, 72, 2, 44)
+  const tex = new THREE.CanvasTexture(c)
+  tex.wrapS = THREE.RepeatWrapping
+  tex.wrapT = THREE.RepeatWrapping
+  tex.colorSpace = THREE.SRGBColorSpace
+  return tex
+}
 
-  // 1. Suspension Arms / Wishbones (carbon fiber dark rods)
-  ctx.strokeStyle = '#2a2a30';
-  ctx.lineWidth = 0.9;
-  ctx.beginPath();
-  // Front wishbones
-  ctx.moveTo(3, 0); ctx.lineTo(6.5, -5.5);
-  ctx.moveTo(3, 0); ctx.lineTo(6.5, 5.5);
-  // Rear wishbones
-  ctx.moveTo(-5, 0); ctx.lineTo(-8.5, -6.5);
-  ctx.moveTo(-5, 0); ctx.lineTo(-8.5, 6.5);
-  ctx.stroke();
+function smoothstepLV(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)))
+  return t * t * (3 - 2 * t)
+}
 
-  // 2. Open Wheels / Tires (4 tires: 2 front, 2 rear)
-  ctx.fillStyle = '#141416';
-  ctx.strokeStyle = (isBest || isSelected) ? accentColor : '#252528';
-  ctx.lineWidth = 0.8;
+function createLVDarkGrassTex() {
+  const c = document.createElement('canvas')
+  c.width = 256
+  c.height = 256
+  const ctx = c.getContext('2d')
 
-  // Front Left & Right (slightly angled by steer angle)
-  const steerRot = (car.steerAngle || 0) * 0.2;
-  
-  // Front Left Tire
-  ctx.save();
-  ctx.translate(6.5, -5.8);
-  ctx.rotate(steerRot);
-  ctx.fillRect(-2.5, -1.3, 5, 2.6);
-  ctx.strokeRect(-2.5, -1.3, 5, 2.6);
-  ctx.restore();
+  // Calibrated deep olive-green & forest-green turf (clearly visible under sRGB->Linear PBR)
+  ctx.fillStyle = '#253f27'
+  ctx.fillRect(0, 0, 256, 256)
 
-  // Front Right Tire
-  ctx.save();
-  ctx.translate(6.5, 5.8);
-  ctx.rotate(steerRot);
-  ctx.fillRect(-2.5, -1.3, 5, 2.6);
-  ctx.strokeRect(-2.5, -1.3, 5, 2.6);
-  ctx.restore();
+  const patches = [
+    { x: 50, y: 60, r: 62, col: 'rgba(54, 88, 48, 0.48)' },
+    { x: 186, y: 50, r: 58, col: 'rgba(24, 48, 30, 0.52)' },
+    { x: 132, y: 175, r: 70, col: 'rgba(46, 78, 44, 0.42)' },
+    { x: 218, y: 210, r: 50, col: 'rgba(28, 54, 34, 0.46)' },
+    { x: 30, y: 214, r: 46, col: 'rgba(58, 92, 50, 0.40)' },
+  ]
+  patches.forEach((pt) => {
+    const grad = ctx.createRadialGradient(pt.x, pt.y, 4, pt.x, pt.y, pt.r)
+    grad.addColorStop(0, pt.col)
+    grad.addColorStop(1, 'transparent')
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, 256, 256)
+  })
 
-  // Rear Tires (wider racing rubber)
-  ctx.fillRect(-10.5, -7.5, 5.5, 3.2);
-  ctx.strokeRect(-10.5, -7.5, 5.5, 3.2);
-  ctx.fillRect(-10.5, 4.3, 5.5, 3.2);
-  ctx.strokeRect(-10.5, 4.3, 5.5, 3.2);
-
-  // 3. Rear Wing (main flap + side endplates)
-  ctx.fillStyle = accentColor;
-  ctx.fillRect(-11.5, -7.2, 2.2, 14.4); // Main horizontal plane
-  ctx.fillStyle = bodyColor;
-  ctx.fillRect(-12.5, -7.5, 3.5, 1.2); // Left endplate
-  ctx.fillRect(-12.5, 6.3, 3.5, 1.2);  // Right endplate
-
-  // 4. Front Wing (aerodynamic nose element)
-  ctx.fillStyle = accentColor;
-  ctx.beginPath();
-  ctx.moveTo(10, -7);
-  ctx.lineTo(12, -7);
-  ctx.lineTo(11, 7);
-  ctx.lineTo(9, 7);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = bodyColor;
-  ctx.fillRect(8.5, -7.2, 3.5, 1.1);
-  ctx.fillRect(8.5, 6.1, 3.5, 1.1);
-
-  // 5. Main Monocoque Chassis & Sidepods (aerodynamic contoured silhouette)
-  ctx.fillStyle = bodyColor;
-  ctx.beginPath();
-  ctx.moveTo(11.5, 0);       // Nose tip
-  ctx.lineTo(4, -1.6);       // Nosecone
-  ctx.lineTo(2, -4.2);       // Left sidepod air intake
-  ctx.lineTo(-6, -4.2);      // Left sidepod undercut
-  ctx.lineTo(-9, -2.5);      // Engine cover coke-bottle taper
-  ctx.lineTo(-9, 2.5);       // Engine cover coke-bottle taper
-  ctx.lineTo(-6, 4.2);       // Right sidepod undercut
-  ctx.lineTo(2, 4.2);        // Right sidepod air intake
-  ctx.lineTo(4, 1.6);        // Nosecone
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.strokeStyle = accentColor;
-  ctx.lineWidth = 0.8;
-  ctx.stroke();
-
-  // 6. Cockpit, Halo & Driver Helmet
-  // Cockpit cockpit opening
-  ctx.fillStyle = '#08080a';
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 3.2, 1.6, 0, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Driver Helmet
-  ctx.fillStyle = isBest ? '#ffd600' : isSelected ? '#00d4ff' : '#ffffff';
-  ctx.beginPath();
-  ctx.arc(0, 0, 1.2, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Halo safety ring
-  ctx.strokeStyle = '#1a1a1f';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.arc(0.4, 0, 2.0, -Math.PI / 2, Math.PI / 2);
-  ctx.stroke();
-
-  // Crash smoke effect
-  if (isCrashed) {
-    const t = Date.now() * 0.005;
-    ctx.fillStyle = `rgba(255, 60, 60, ${Math.max(0, 0.5 - (t % 1))})`;
-    ctx.beginPath();
-    ctx.arc(-8 - (t * 4 % 8), Math.sin(t * 3) * 3, 2 + (t * 2 % 4), 0, Math.PI * 2);
-    ctx.fill();
+  // Subtle deterministic turf density micro-texture
+  for (let i = 0; i < 4000; i++) {
+    const x = (i * 79 + (i % 7) * 13) % 256
+    const y = (i * 131 + (i % 5) * 17) % 256
+    const shade = i % 4
+    ctx.fillStyle =
+      shade === 0
+        ? 'rgba(66, 102, 56, 0.42)'
+        : shade === 1
+          ? 'rgba(22, 42, 26, 0.48)'
+          : shade === 2
+            ? 'rgba(52, 84, 46, 0.35)'
+            : 'rgba(30, 56, 36, 0.38)'
+    ctx.fillRect(x, y, 2, i % 3 === 0 ? 3 : 2)
   }
 
-  ctx.restore();
-};
+  const tex = new THREE.CanvasTexture(c)
+  tex.wrapS = THREE.RepeatWrapping
+  tex.wrapT = THREE.RepeatWrapping
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = 4
+  return tex
+}
+
+function createLVCyanGlowTex() {
+  const c = document.createElement('canvas')
+  c.width = 128
+  c.height = 128
+  const ctx = c.getContext('2d')
+  const grad = ctx.createRadialGradient(64, 64, 2, 64, 64, 62)
+  grad.addColorStop(0, 'rgba(0, 212, 255, 0.72)')
+  grad.addColorStop(0.35, 'rgba(0, 174, 255, 0.30)')
+  grad.addColorStop(0.75, 'rgba(0, 130, 220, 0.08)')
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)')
+  ctx.fillStyle = grad
+  ctx.fillRect(0, 0, 128, 128)
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  return tex
+}
+
+function buildLVRollingTerrain3D(samples, wallOff, grassTex) {
+  const envGroup = new THREE.Group()
+  const width = 440
+  const depth = 360
+  const segX = 112
+  const segZ = 92
+  const cols = segX + 1
+
+  const geo = new THREE.PlaneGeometry(width, depth, segX, segZ)
+  geo.rotateX(-Math.PI / 2)
+
+  const posAttr = geo.attributes.position
+  const uvAttr = geo.attributes.uv
+  const count = posAttr.count
+  const colors = new Float32Array(count * 3)
+  const distGrid = new Float32Array(count)
+
+  // Subsample track centerline for fast exact nearest-point heightfield blending
+  const stride = Math.max(1, Math.floor(samples.length / 180))
+  const trackRefs = []
+  for (let i = 0; i < samples.length; i += stride) {
+    trackRefs.push(samples[i])
+  }
+
+  for (let i = 0; i < count; i++) {
+    const vx = posAttr.getX(i)
+    const vz = posAttr.getZ(i)
+
+    let minDistSq = Infinity
+    let nearestY = 0
+    for (let j = 0; j < trackRefs.length; j++) {
+      const s = trackRefs[j]
+      const dx = vx - s.cx
+      const dz = vz - s.cz
+      const d2 = dx * dx + dz * dz
+      if (d2 < minDistSq) {
+        minDistSq = d2
+        nearestY = s.cy
+      }
+    }
+    const dTrack = Math.sqrt(minDistSq)
+    distGrid[i] = dTrack
+
+    // Gentle multi-octave rolling hills outside circuit barriers
+    const hillWave =
+      Math.sin(vx * 0.022 + 0.5) * Math.cos(vz * 0.028 - 0.4) * 2.8 +
+      Math.sin(vx * 0.048 - vz * 0.038 + 1.2) * 1.25 +
+      Math.cos(vx * 0.015 + vz * 0.019 + 2.1) * 1.65
+
+    const radialDist = Math.hypot(vx * 0.76, vz)
+    const horizonLift = smoothstepLV(70, 160, radialDist) * 3.0
+    const foregroundAtten = vz > 28 ? 0.45 : 1.0
+
+    // Keep track corridor safely beneath road/kerbs/verges while rising outside barriers
+    const outerBlend = smoothstepLV(wallOff + 1.6, wallOff + 18.0, dTrack)
+    const rawHillY = hillWave * foregroundAtten + horizonLift * (vz > 35 ? 0.3 : 1.0)
+    const y = (nearestY - 0.68) * (1 - outerBlend) + (rawHillY - 0.55) * outerBlend
+    posAttr.setY(i, y)
+
+    uvAttr.setXY(i, uvAttr.getX(i) * 26, uvAttr.getY(i) * 21)
+
+    // Subtle elevation-based linear tint (1.0 near verge skirt so seam is seamless)
+    const hNorm = Math.max(-1, Math.min(1, y / 4.8))
+    const shade = 0.78 + smoothstepLV(-0.7, 0.9, hNorm) * 0.44
+    const skirtFade = smoothstepLV(wallOff + 2.2, wallOff + 13.0, dTrack)
+    colors[i * 3] = 1.0 + skirtFade * (shade * 0.96 - 1.0)
+    colors[i * 3 + 1] = 1.0 + skirtFade * (shade * 1.06 - 1.0)
+    colors[i * 3 + 2] = 1.0 + skirtFade * (shade * 0.88 - 1.0)
+  }
+
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+  geo.computeVertexNormals()
+
+  const terrainMat = new THREE.MeshStandardMaterial({
+    map: grassTex,
+    vertexColors: true,
+    roughness: 0.94,
+    metalness: 0.02,
+  })
+  const terrainMesh = new THREE.Mesh(geo, terrainMat)
+  terrainMesh.receiveShadow = true
+  envGroup.add(terrainMesh)
+
+  // Marching-squares topographical iso-contours strictly outside barriers
+  const contourLevels = [-2.8, -1.2, 0.4, 2.0, 3.6, 5.2]
+  const contourPts = []
+  const minContourDist = wallOff + 2.5
+
+  const pushInterp = (iA, iB, level) => {
+    const yA = posAttr.getY(iA)
+    const yB = posAttr.getY(iB)
+    const denom = yB - yA
+    const t = Math.abs(denom) < 1e-5 ? 0.5 : Math.max(0, Math.min(1, (level - yA) / denom))
+    contourPts.push(
+      posAttr.getX(iA) + (posAttr.getX(iB) - posAttr.getX(iA)) * t,
+      yA + denom * t + 0.06,
+      posAttr.getZ(iA) + (posAttr.getZ(iB) - posAttr.getZ(iA)) * t
+    )
+  }
+
+  for (let r = 0; r < segZ; r++) {
+    for (let c = 0; c < segX; c++) {
+      const i0 = r * cols + c
+      const i1 = i0 + 1
+      const i2 = i0 + cols + 1
+      const i3 = i0 + cols
+      if (
+        distGrid[i0] < minContourDist ||
+        distGrid[i1] < minContourDist ||
+        distGrid[i2] < minContourDist ||
+        distGrid[i3] < minContourDist
+      ) {
+        continue
+      }
+      const ys = [posAttr.getY(i0), posAttr.getY(i1), posAttr.getY(i2), posAttr.getY(i3)]
+      const corners = [i0, i1, i2, i3]
+      for (let lIdx = 0; lIdx < contourLevels.length; lIdx++) {
+        const level = contourLevels[lIdx]
+        const hits = []
+        for (let e = 0; e < 4; e++) {
+          const next = (e + 1) & 3
+          if ((ys[e] < level && ys[next] >= level) || (ys[next] < level && ys[e] >= level)) {
+            hits.push([corners[e], corners[next]])
+          }
+        }
+        if (hits.length === 2) {
+          pushInterp(hits[0][0], hits[0][1], level)
+          pushInterp(hits[1][0], hits[1][1], level)
+        } else if (hits.length === 4) {
+          pushInterp(hits[0][0], hits[0][1], level)
+          pushInterp(hits[1][0], hits[1][1], level)
+          pushInterp(hits[2][0], hits[2][1], level)
+          pushInterp(hits[3][0], hits[3][1], level)
+        }
+      }
+    }
+  }
+
+  if (contourPts.length >= 6) {
+    const contourGeo = new THREE.BufferGeometry()
+    contourGeo.setAttribute('position', new THREE.Float32BufferAttribute(contourPts, 3))
+    envGroup.add(new THREE.LineSegments(
+      contourGeo,
+      new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.22 })
+    ))
+  }
+
+  // Faint surface-hugging engineering reference grid strictly outside barriers
+  const gridPts = []
+  const minGridDist = wallOff + 3.4
+  for (let r = 0; r <= segZ; r += 6) {
+    for (let c = 0; c < segX; c++) {
+      const a = r * cols + c
+      const b = a + 1
+      if (distGrid[a] >= minGridDist && distGrid[b] >= minGridDist) {
+        gridPts.push(
+          posAttr.getX(a), posAttr.getY(a) + 0.045, posAttr.getZ(a),
+          posAttr.getX(b), posAttr.getY(b) + 0.045, posAttr.getZ(b)
+        )
+      }
+    }
+  }
+  for (let c = 0; c <= segX; c += 6) {
+    for (let r = 0; r < segZ; r++) {
+      const a = r * cols + c
+      const b = a + cols
+      if (distGrid[a] >= minGridDist && distGrid[b] >= minGridDist) {
+        gridPts.push(
+          posAttr.getX(a), posAttr.getY(a) + 0.045, posAttr.getZ(a),
+          posAttr.getX(b), posAttr.getY(b) + 0.045, posAttr.getZ(b)
+        )
+      }
+    }
+  }
+  if (gridPts.length >= 6) {
+    const gridGeo = new THREE.BufferGeometry()
+    gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(gridPts, 3))
+    envGroup.add(new THREE.LineSegments(
+      gridGeo,
+      new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.085 })
+    ))
+  }
+
+  return envGroup
+}
+
+function buildLVRibbon(samples, offIn, offOut, yIn, yOut, uvScale = 0.25) {
+  const pos = []
+  const uvs = []
+  const idx = []
+  let dist = 0
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]
+    if (i > 0) dist += Math.hypot(s.cx - samples[i - 1].cx, s.cz - samples[i - 1].cz)
+    pos.push(s.cx + s.nx * offIn, s.cy + yIn, s.cz + s.nz * offIn)
+    pos.push(s.cx + s.nx * offOut, s.cy + yOut, s.cz + s.nz * offOut)
+    const v = dist * uvScale
+    uvs.push(0, v, 1, v)
+    if (i < samples.length - 1) {
+      const b = i * 2
+      idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2)
+    }
+  }
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
+  geo.setIndex(idx)
+  geo.computeVertexNormals()
+  return geo
+}
+
+function buildLVWall(samples, off, height, yBase) {
+  const pos = []
+  const idx = []
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]
+    const x = s.cx + s.nx * off
+    const z = s.cz + s.nz * off
+    pos.push(x, s.cy + yBase, z, x, s.cy + yBase + height, z)
+    if (i < samples.length - 1) {
+      const b = i * 2
+      idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2)
+    }
+  }
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+  geo.setIndex(idx)
+  geo.computeVertexNormals()
+  return geo
+}
+
+function buildLVCircuit3D() {
+  const group = new THREE.Group()
+  const total = TRACK_POINTS.length
+  const samples = []
+  for (let i = 0; i <= total; i++) {
+    const p = (i % total) / total
+    const ts = getTrackState(p)
+    const [cx, cy, cz] = toLV3D(ts.pos.x, ts.pos.y, p)
+    samples.push({ cx, cy, cz, nx: ts.normal.x, nz: ts.normal.y, tx: ts.tangent.x, tz: ts.tangent.y })
+  }
+
+  const halfRoad = TRACK_WIDTH * LV_SCALE // 4.48
+  const kerbOut = halfRoad + 0.65
+  const wallOff = halfRoad + 1.55
+  const grassOut = halfRoad + 8.5
+
+  // Road Asphalt
+  const roadMat = new THREE.MeshStandardMaterial({
+    map: createLVAsphaltTexture(),
+    roughness: 0.78,
+    metalness: 0.14,
+    side: THREE.DoubleSide,
+  })
+  const roadMesh = new THREE.Mesh(buildLVRibbon(samples, -halfRoad, halfRoad, 0.02, 0.02, 0.08), roadMat)
+  roadMesh.receiveShadow = true
+  group.add(roadMesh)
+
+  // Red & White F1 Kerbs
+  const kerbMat = new THREE.MeshStandardMaterial({
+    map: createLVKerbTexture(),
+    roughness: 0.55,
+    metalness: 0.05,
+    side: THREE.DoubleSide,
+  })
+  group.add(new THREE.Mesh(buildLVRibbon(samples, halfRoad, kerbOut, 0.05, 0.03, 0.48), kerbMat))
+  group.add(new THREE.Mesh(buildLVRibbon(samples, -kerbOut, -halfRoad, 0.03, 0.05, 0.48), kerbMat))
+
+  // Roadside Natural Grass + 3D Rolling Terrain & Topographical Details
+  const grassTex = createLVDarkGrassTex()
+  const grassMat = new THREE.MeshStandardMaterial({
+    map: grassTex,
+    roughness: 0.94,
+    metalness: 0.02,
+    side: THREE.DoubleSide,
+  })
+  const outerGrass = new THREE.Mesh(buildLVRibbon(samples, kerbOut, grassOut, 0.0, -0.45, 0.16), grassMat)
+  outerGrass.receiveShadow = true
+  const innerGrass = new THREE.Mesh(buildLVRibbon(samples, -grassOut, -kerbOut, -0.5, 0.0, 0.16), grassMat)
+  innerGrass.receiveShadow = true
+  group.add(outerGrass)
+  group.add(innerGrass)
+
+  group.add(buildLVRollingTerrain3D(samples, wallOff, grassTex))
+
+  // Subtle Perimeter Elevation Contours strictly outside barriers
+  const ringMat = new THREE.LineBasicMaterial({ color: '#2ea8cc', transparent: true, opacity: 0.28 })
+  ;[
+    { off: wallOff + 2.4, yOff: -0.16 },
+    { off: wallOff + 5.8, yOff: -0.36 },
+  ].forEach((rSpec) => {
+    const rPts = samples.map((s) => new THREE.Vector3(s.cx + s.nx * rSpec.off, s.cy + rSpec.yOff, s.cz + s.nz * rSpec.off))
+    group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(rPts), ringMat))
+  })
+
+  // Discreet Trackside Engineering Bollards (outside barriers)
+  const bollardStep = 30
+  const bollardCount = Math.floor(samples.length / bollardStep)
+  const bollardBaseGeo = new THREE.BoxGeometry(0.3, 0.56, 0.3)
+  const bollardBaseMat = new THREE.MeshStandardMaterial({ color: '#141e30', metalness: 0.55, roughness: 0.45 })
+  const bollardCapGeo = new THREE.BoxGeometry(0.32, 0.09, 0.32)
+  const bollardCapMat = new THREE.MeshBasicMaterial({ color: '#00c8ff', transparent: true, opacity: 0.72 })
+  const bollardInst = new THREE.InstancedMesh(bollardBaseGeo, bollardBaseMat, bollardCount)
+  const capInst = new THREE.InstancedMesh(bollardCapGeo, bollardCapMat, bollardCount)
+  const bDummy = new THREE.Object3D()
+  let bIdx = 0
+  for (let i = 0; i < samples.length && bIdx < bollardCount; i += bollardStep) {
+    const s = samples[i]
+    const off = wallOff + 1.55
+    const yaw = Math.atan2(s.tx, s.tz)
+    bDummy.position.set(s.cx + s.nx * off, s.cy + 0.16, s.cz + s.nz * off)
+    bDummy.rotation.set(0, yaw, 0)
+    bDummy.updateMatrix()
+    bollardInst.setMatrixAt(bIdx, bDummy.matrix)
+
+    bDummy.position.set(s.cx + s.nx * off, s.cy + 0.46, s.cz + s.nz * off)
+    bDummy.updateMatrix()
+    capInst.setMatrixAt(bIdx, bDummy.matrix)
+    bIdx++
+  }
+  bollardInst.count = bIdx
+  capInst.count = bIdx
+  group.add(bollardInst)
+  group.add(capInst)
+
+  // Discreet Cyan Telemetry Beacons & Ground Glow Pads outside barriers
+  const glowTex = createLVCyanGlowTex()
+  const glowPadMat = new THREE.MeshBasicMaterial({
+    map: glowTex,
+    transparent: true,
+    opacity: 0.4,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  })
+  const mastGeo = new THREE.CylinderGeometry(0.09, 0.14, 1.45, 8)
+  const mastMat = new THREE.MeshStandardMaterial({ color: '#182438', metalness: 0.65, roughness: 0.35 })
+  const tipGeo = new THREE.CylinderGeometry(0.15, 0.15, 0.24, 10)
+  const tipMat = new THREE.MeshBasicMaterial({ color: '#00e5ff' })
+  ;[0.08, 0.24, 0.41, 0.58, 0.75, 0.91].forEach((prog) => {
+    const ts = getTrackState(prog)
+    const bOff = wallOff + 2.35
+    const [bx, by, bz] = toLV3D(ts.pos.x + ts.normal.x * (bOff / LV_SCALE), ts.pos.y + ts.normal.y * (bOff / LV_SCALE), prog, -0.15)
+
+    const mast = new THREE.Mesh(mastGeo, mastMat)
+    mast.position.set(bx, by + 0.7, bz)
+    group.add(mast)
+
+    const tip = new THREE.Mesh(tipGeo, tipMat)
+    tip.position.set(bx, by + 1.48, bz)
+    group.add(tip)
+
+    const glowDisc = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 3.4), glowPadMat)
+    glowDisc.position.set(bx, by + 0.06, bz)
+    glowDisc.rotation.x = -Math.PI / 2
+    glowDisc.renderOrder = 2
+    group.add(glowDisc)
+  })
+
+  // Minimal Cyan Sector Reference Indicators outside perimeter barrier
+  const sectorPadMat = new THREE.MeshBasicMaterial({ color: '#00c8ff', transparent: true, opacity: 0.34, side: THREE.DoubleSide })
+  ;[0.08, 0.33, 0.66].forEach((prog) => {
+    const ts = getTrackState(prog)
+    const padOff = wallOff + 1.4
+    const [px, py, pz] = toLV3D(ts.pos.x + ts.normal.x * (padOff / LV_SCALE), ts.pos.y + ts.normal.y * (padOff / LV_SCALE), prog, -0.05)
+    const pad = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 0.6), sectorPadMat)
+    pad.position.set(px, py, pz)
+    pad.rotation.order = 'YXZ'
+    pad.rotation.y = Math.atan2(ts.tangent.x, ts.tangent.y)
+    pad.rotation.x = -Math.PI / 2
+    group.add(pad)
+  })
+
+  // Trackside Steel Barriers + Electric Blue / Racing Red Top Accents
+  const wallMat = new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.45, metalness: 0.62, side: THREE.DoubleSide })
+  group.add(new THREE.Mesh(buildLVWall(samples, wallOff, 0.55, 0.06), wallMat))
+  group.add(new THREE.Mesh(buildLVWall(samples, -wallOff, 0.55, 0.06), wallMat))
+  group.add(new THREE.Mesh(buildLVWall(samples, wallOff, 0.09, 0.61), new THREE.MeshBasicMaterial({ color: '#00a8ff', side: THREE.DoubleSide })))
+  group.add(new THREE.Mesh(buildLVWall(samples, -wallOff, 0.09, 0.61), new THREE.MeshBasicMaterial({ color: '#e10600', side: THREE.DoubleSide })))
+
+  // Start/Finish Checkered Line & Gantry at progress = 0.08
+  const sf = getTrackState(0.08)
+  const [sx, sy, sz] = toLV3D(sf.pos.x, sf.pos.y, 0.08, 0.06)
+  const sfYaw = Math.atan2(sf.tangent.x, sf.tangent.y)
+  const startStrip = new THREE.Mesh(
+    new THREE.PlaneGeometry(halfRoad * 2, 1.35),
+    new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.82, side: THREE.DoubleSide })
+  )
+  startStrip.position.set(sx, sy, sz)
+  startStrip.rotation.order = 'YXZ'
+  startStrip.rotation.y = sfYaw
+  startStrip.rotation.x = -Math.PI / 2
+  group.add(startStrip)
+
+  const gantry = new THREE.Group()
+  gantry.position.set(sx, sy - 0.06, sz)
+  gantry.rotation.y = sfYaw
+  const gMat = new THREE.MeshStandardMaterial({ color: '#0f172a', metalness: 0.7, roughness: 0.35 })
+  const postL = new THREE.Mesh(new THREE.BoxGeometry(0.36, 3.6, 0.45), gMat)
+  postL.position.set(-halfRoad - 0.55, 1.8, 0)
+  const postR = new THREE.Mesh(new THREE.BoxGeometry(0.36, 3.6, 0.45), gMat)
+  postR.position.set(halfRoad + 0.55, 1.8, 0)
+  const bridge = new THREE.Mesh(new THREE.BoxGeometry(halfRoad * 2 + 1.5, 0.55, 0.48), gMat)
+  bridge.position.set(0, 3.45, 0)
+  const accent = new THREE.Mesh(
+    new THREE.BoxGeometry(halfRoad * 2 + 1.1, 0.12, 0.52),
+    new THREE.MeshBasicMaterial({ color: '#ffd100' })
+  )
+  accent.position.set(0, 3.72, 0)
+  gantry.add(postL, postR, bridge, accent)
+  group.add(gantry)
+
+  return group
+}
+
+function computeIsometricFitDistance(camera, dirVec) {
+  const aspect = camera.aspect || 1.5
+  const tanHalfY = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5))
+  const tanHalfX = tanHalfY * aspect
+
+  const forward = dirVec.clone().negate().normalize()
+  const worldUp = new THREE.Vector3(0, 1, 0)
+  const right = new THREE.Vector3().crossVectors(forward, worldUp).normalize()
+  const up = new THREE.Vector3().crossVectors(right, forward).normalize()
+
+  const { halfW, halfD } = LV_BOUNDS
+  const halfH = 3.2
+  let maxProjX = 0
+  let maxProjY = 0
+  let maxDepth = 0
+
+  for (let sx = -1; sx <= 1; sx += 2) {
+    for (let sy = -1; sy <= 1; sy += 2) {
+      for (let sz = -1; sz <= 1; sz += 2) {
+        const cx = sx * halfW
+        const cy = sy * halfH
+        const cz = sz * halfD
+        maxProjX = Math.max(maxProjX, Math.abs(cx * right.x + cy * right.y + cz * right.z))
+        maxProjY = Math.max(maxProjY, Math.abs(cx * up.x + cy * up.y + cz * up.z))
+        maxDepth = Math.max(maxDepth, -(cx * forward.x + cy * forward.y + cz * forward.z))
+      }
+    }
+  }
+
+  return Math.max(maxProjY / (0.86 * tanHalfY), maxProjX / (0.86 * tanHalfX)) + maxDepth * 0.45
+}
+
+const SENSOR_ANGLES = [0, -Math.PI / 4, Math.PI / 4, -Math.PI / 2, Math.PI / 2]
 
 function SensorCanvas({ simState, selectedCarId, viewMode, zoom, pan }) {
-  const canvasRef = useRef(null);
-  const camRef = useRef({ x: 410, y: 295, zoom: 1 });
-  
-  // Keep live references to avoid stale closure in requestAnimationFrame loop
-  const liveProps = useRef({ simState, selectedCarId, viewMode, zoom, pan });
-  liveProps.current = { simState, selectedCarId, viewMode, zoom, pan };
+  const hostRef = useRef(null)
+  const canvasRef = useRef(null)
+
+  const liveProps = useRef({ simState, selectedCarId, viewMode, zoom, pan })
+  useEffect(() => {
+    liveProps.current = { simState, selectedCarId, viewMode, zoom, pan }
+  }, [simState, selectedCarId, viewMode, zoom, pan])
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    
-    let animId;
-    const render = () => {
-      const { simState, selectedCarId, viewMode, zoom, pan } = liveProps.current;
-      const state = simState.current;
-      if (!state) {
-        animId = requestAnimationFrame(render);
-        return;
-      }
-      
-      const rect = canvas.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
-        canvas.width = Math.round(rect.width * dpr);
-        canvas.height = Math.round(rect.height * dpr);
-      }
-      const w = canvas.width;
-      const h = canvas.height;
-      const ctx = canvas.getContext('2d');
-      ctx.clearRect(0, 0, w, h);
+    const host = hostRef.current
+    const canvas = canvasRef.current
+    if (!host || !canvas) return
 
-      // Determine follow target
-      let followCar = null;
-      if (viewMode === 'FOLLOW_SELECTED' && selectedCarId !== null) {
-        followCar = state.cars.find(c => c.id === selectedCarId);
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    renderer.shadowMap.enabled = true
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+
+    const scene = new THREE.Scene()
+    scene.background = new THREE.Color('#07111e')
+    scene.fog = new THREE.Fog('#07111e', 240, 560)
+
+    const camera = new THREE.PerspectiveCamera(40, 1.5, 0.5, 900)
+
+    // Lighting
+    scene.add(new THREE.HemisphereLight('#9ad1ff', '#1b2e1f', 1.08))
+    const sun = new THREE.DirectionalLight('#fff7eb', 1.52)
+    sun.position.set(70, 135, 60)
+    sun.castShadow = true
+    sun.shadow.mapSize.width = 1024
+    sun.shadow.mapSize.height = 1024
+    sun.shadow.camera.near = 10
+    sun.shadow.camera.far = 300
+    sun.shadow.camera.left = -125
+    sun.shadow.camera.right = 125
+    sun.shadow.camera.top = 95
+    sun.shadow.camera.bottom = -95
+    scene.add(sun)
+
+    // 3D Circuit
+    scene.add(buildLVCircuit3D())
+
+    // 10 Individual 3D F1 Cars (Red Bull Racing-inspired NeuralDrive F1 liveries)
+    const carEntries = []
+    const liveryCycle = ['human', 'prime', 'v2', 'v1']
+    const ringGeo = new THREE.RingGeometry(1.45, 1.72, 24)
+    const dotGeo = new THREE.SphereGeometry(0.28, 8, 8)
+    const ensureCarEntry = (idx) => {
+      while (carEntries.length <= idx) {
+        const i = carEntries.length
+        const liveryKey = i === 0 ? 'human' : liveryCycle[i % liveryCycle.length]
+        const carObj = buildF1CarMesh(liveryKey)
+        carObj.root.scale.setScalar(0.75)
+
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: '#00a8ff',
+          transparent: true,
+          opacity: 0.75,
+          side: THREE.DoubleSide,
+        })
+        const ring = new THREE.Mesh(ringGeo, ringMat)
+        ring.rotation.x = -Math.PI / 2
+        ring.position.y = 0.08
+        carObj.root.add(ring)
+
+        scene.add(carObj.root)
+        carEntries.push({ carObj, ringMat })
+      }
+      return carEntries[idx]
+    }
+
+    // Active Trail Line (for followed/best car)
+    const MAX_TRAIL = 36
+    const trailArr = new Float32Array(MAX_TRAIL * 3)
+    const trailGeo = new THREE.BufferGeometry()
+    trailGeo.setAttribute('position', new THREE.BufferAttribute(trailArr, 3))
+    trailGeo.setDrawRange(0, 0)
+    const trailMat = new THREE.LineBasicMaterial({ color: '#00d4ff', transparent: true, opacity: 0.85 })
+    const trailLine = new THREE.Line(trailGeo, trailMat)
+    trailLine.frustumCulled = false
+    scene.add(trailLine)
+
+    // 5 Vivid 3D Sensor Rays + Hit Spheres for inspected active car
+    const rayObjs = SENSOR_ANGLES.map(() => {
+      const arr = new Float32Array(6)
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.BufferAttribute(arr, 3))
+      const mat = new THREE.LineBasicMaterial({ color: '#00ff88', transparent: true, opacity: 0.92 })
+      const line = new THREE.Line(geo, mat)
+      line.frustumCulled = false
+      line.visible = false
+      scene.add(line)
+
+      const dotMat = new THREE.MeshBasicMaterial({ color: '#00ff88' })
+      const dot = new THREE.Mesh(dotGeo, dotMat)
+      dot.visible = false
+      scene.add(dot)
+      return { arr, geo, mat, line, dotMat, dot }
+    })
+
+    const isoDir = new THREE.Vector3(-0.3, 0.76, 0.57).normalize()
+    const freeDir = new THREE.Vector3()
+    const camPos = new THREE.Vector3()
+    const camLook = new THREE.Vector3(0, 0, 0)
+    const desiredPos = new THREE.Vector3()
+    const desiredLook = new THREE.Vector3()
+    let hasSnappedInitial = false
+
+    const syncResize = () => {
+      const rect = host.getBoundingClientRect()
+      const w = Math.max(1, Math.round(rect.width))
+      const h = Math.max(1, Math.round(rect.height))
+      renderer.setSize(w, h, false)
+      camera.aspect = w / h
+      camera.updateProjectionMatrix()
+    }
+    syncResize()
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncResize) : null
+    ro?.observe(host)
+    window.addEventListener('resize', syncResize)
+
+    const findLVElevation = (wx, wy) => {
+      let bestIdx = 0
+      let bestD2 = Infinity
+      for (let i = 0; i < TRACK_POINTS.length; i += 2) {
+        const dx = TRACK_POINTS[i].x - wx
+        const dy = TRACK_POINTS[i].y - wy
+        const d2 = dx * dx + dy * dy
+        if (d2 < bestD2) {
+          bestD2 = d2
+          bestIdx = i
+        }
+      }
+      return getLVElevation(bestIdx / TRACK_POINTS.length)
+    }
+    const trailElevCache = new WeakMap()
+
+    const resolveCarPose = (car) => {
+      if (stateRefFrameZero(car)) {
+        const ts = getTrackState(car.progress)
+        return {
+          x: ts.pos.x + ts.normal.x * car.cte,
+          y: ts.pos.y + ts.normal.y * car.cte,
+          heading: Math.atan2(ts.tangent.y, ts.tangent.x) + (car.steerAngle || 0) * 0.45,
+        }
+      }
+      return { x: car.carX, y: car.carY, heading: car.heading }
+    }
+
+    const stateRefFrameZero = (car) => car.carX === 0 && car.carY === 0
+
+    const dsSlope = 0.004 * TRACK_LENGTH_PX * LV_SCALE
+    let lastTime = performance.now()
+    let animId = null
+
+    const render = (now) => {
+      const dt = Math.min((now - lastTime) / 1000, 0.05)
+      lastTime = now
+      const { simState: stRef, selectedCarId: selId, viewMode: mode, zoom: zRaw, pan: pVal } = liveProps.current
+      const state = stRef.current
+      if (!state) {
+        animId = requestAnimationFrame(render)
+        return
+      }
+
+      const z = Math.max(0.5, zRaw || 1)
+
+      // Determine follow target (preserving exact LearningViz priority)
+      let followCar = null
+      if (mode === 'FOLLOW_SELECTED' && selId !== null) {
+        followCar = state.cars.find((c) => c.id === selId)
       }
       if (!followCar) {
-        // FOLLOW_BEST: follow current best active agent, or overall best if none active
-        followCar = state.cars.find(c => c.id === state.bestCarId && c.status === 'ACTIVE')
-          || state.cars.find(c => c.status === 'ACTIVE')
-          || state.cars.find(c => c.id === state.bestCarId)
-          || state.cars[0];
+        followCar =
+          state.cars.find((c) => c.id === state.bestCarId && c.status === 'ACTIVE') ||
+          state.cars.find((c) => c.status === 'ACTIVE') ||
+          state.cars.find((c) => c.id === state.bestCarId) ||
+          state.cars[0]
       }
 
-      // Camera target calculation for each mode
-      let targetX, targetY, targetZ;
-      if (viewMode === 'OVERVIEW') {
-        targetX = 410;
-        targetY = 295;
-        // Base overview fits the full track; zoom multiplier scales it
-        const baseOverviewZoom = Math.min(w / 880, h / 620);
-        targetZ = baseOverviewZoom * zoom;
-      } else if (viewMode === 'FREE') {
-        targetX = 410 - pan.x;
-        targetY = 295 - pan.y;
-        targetZ = zoom;
-      } else {
-        // FOLLOW_BEST or FOLLOW_SELECTED
-        targetX = followCar ? followCar.carX : 410;
-        targetY = followCar ? followCar.carY : 295;
-        // Follow zoom smoothly scales with zoom buttons: 1.8x base * zoom
-        targetZ = 1.8 * zoom;
-      }
+      // Sync all 3D F1 cars to exact simulation state
+      state.cars.forEach((car, idx) => {
+        const entry = ensureCarEntry(idx)
+        const { carObj, ringMat } = entry
+        const isBest = car.id === state.bestCarId
+        const isSelected = car.id === selId
+        const isCrashed = car.status === 'CRASHED' || car.crashed
+        const isFailed = car.status === 'FAILED'
+        const isCompleted = car.completed || car.status === 'COMPLETED'
 
-      // Smooth camera interpolation
-      camRef.current.x += (targetX - camRef.current.x) * 0.12;
-      camRef.current.y += (targetY - camRef.current.y) * 0.12;
-      camRef.current.zoom += (targetZ - camRef.current.zoom) * 0.12;
+        const pose = resolveCarPose(car)
+        const [wx, wy, wz] = toLV3D(pose.x, pose.y, car.progress)
+        carObj.root.position.set(wx, wy, wz)
 
-      ctx.save();
-      ctx.translate(w / 2, h / 2);
-      ctx.scale(camRef.current.zoom, camRef.current.zoom);
-      ctx.translate(-camRef.current.x, -camRef.current.y);
+        const pitch = -Math.atan2(
+          getLVElevation(car.progress + 0.002) - getLVElevation(car.progress - 0.002),
+          dsSlope
+        )
+        carObj.root.rotation.y = Math.PI / 2 - pose.heading
+        carObj.root.rotation.x = pitch
+        carObj.root.rotation.z = isCrashed ? 0.16 : 0
 
-      // Render track (fully transparent background)
-      drawCachedTrack(ctx);
+        const steerRot = -(car.steerAngle || 0) * 0.35
+        carObj.frontWheelPivots.forEach((p) => { p.rotation.y = steerRot })
 
-      const targetFollowId = followCar ? followCar.id : state.bestCarId;
-
-      // Draw trails
-      state.cars.forEach(car => {
-        const isFollowedCar = (car.id === targetFollowId) || (car.id === selectedCarId);
-        if (isFollowedCar && car.trail && car.trail.length > 1) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(car.trail[0].x, car.trail[0].y);
-          for (let j = 1; j < car.trail.length; j++) {
-            ctx.lineTo(car.trail[j].x, car.trail[j].y);
-          }
-          ctx.strokeStyle = car.id === state.bestCarId ? 'rgba(0, 212, 255, 0.6)' : 'rgba(179, 136, 255, 0.6)';
-          ctx.lineWidth = Math.max(1.5, 2.5 / camRef.current.zoom);
-          ctx.stroke();
-          ctx.restore();
+        if (car.status === 'ACTIVE') {
+          const wheelSpin = (car.speed * LV_SCALE * dt) / (0.35 * 0.75)
+          carObj.wheelMeshes.forEach((w) => { w.rotation.x += wheelSpin })
         }
-      });
 
-      // Draw all cars as F1 silhouettes
-      state.cars.forEach(car => {
-        const isSelected = (car.id === selectedCarId);
-        const isBest = (car.id === state.bestCarId);
-        drawF1Car(ctx, car, isSelected, isBest, camRef.current.zoom);
-      });
+        if (isCrashed) {
+          ringMat.color.setHex(0xe10600)
+          ringMat.opacity = 0.9
+        } else if (isFailed) {
+          ringMat.color.setHex(0xff9500)
+          ringMat.opacity = 0.85
+        } else if (isCompleted) {
+          ringMat.color.setHex(0x00ff88)
+          ringMat.opacity = 0.9
+        } else if (isBest) {
+          ringMat.color.setHex(0x00d4ff)
+          ringMat.opacity = 0.95
+        } else if (isSelected) {
+          ringMat.color.setHex(0xffd100)
+          ringMat.opacity = 0.95
+        } else {
+          ringMat.color.setHex(0x38bdf8)
+          ringMat.opacity = 0.32
+        }
+      })
 
-      // Draw vivid Sensor Rays for the followed or inspected active car
-      const inspectedCar = (selectedCarId !== null) 
-        ? state.cars.find(c => c.id === selectedCarId) 
-        : followCar;
-
-      if (inspectedCar && inspectedCar.status === 'ACTIVE' && inspectedCar.sensors) {
-        ctx.save();
-        ctx.translate(inspectedCar.carX, inspectedCar.carY);
-        ctx.rotate(inspectedCar.heading);
-
-        const angles = [0, -Math.PI / 4, Math.PI / 4, -Math.PI / 2, Math.PI / 2];
-        const t = Date.now() * 0.006;
-        const currentCamZoom = camRef.current.zoom;
-
-        angles.forEach((a, i) => {
-          const dist = inspectedCar.sensors[i];
-          const normDist = Math.max(0, Math.min(1, dist / MAX_SENSOR_RANGE));
-
-          // Strict color-coding: Green = safe (> 0.6), Yellow = caution (0.25 - 0.6), Red = danger (< 0.25)
-          let strokeColor, fillColor;
-          if (normDist > 0.6) {
-            strokeColor = 'rgba(0, 255, 136, 0.9)';
-            fillColor = '#00ff88';
-          } else if (normDist >= 0.25) {
-            strokeColor = 'rgba(255, 214, 0, 0.95)';
-            fillColor = '#ffd600';
-          } else {
-            strokeColor = 'rgba(255, 45, 85, 0.95)';
-            fillColor = '#ff2d55';
+      // Sync Trail for followed/selected car (with per-point cached road elevation)
+      const inspectedCar = selId !== null ? state.cars.find((c) => c.id === selId) : followCar
+      if (inspectedCar && inspectedCar.trail && inspectedCar.trail.length > 1) {
+        const count = Math.min(inspectedCar.trail.length, MAX_TRAIL)
+        const start = inspectedCar.trail.length - count
+        for (let j = 0; j < count; j++) {
+          const pt = inspectedCar.trail[start + j]
+          let elev = trailElevCache.get(pt)
+          if (elev === undefined) {
+            elev = findLVElevation(pt.x, pt.y) + 0.1
+            trailElevCache.set(pt, elev)
           }
-
-          const endX = Math.cos(a) * dist;
-          const endY = Math.sin(a) * dist;
-
-          // Adaptive ray thickness for crisp visibility at any zoom level
-          const rayThickness = Math.max(1.8, 3.0 / currentCamZoom);
-          ctx.beginPath();
-          ctx.moveTo(0, 0);
-          ctx.lineTo(endX, endY);
-          ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = rayThickness;
-          ctx.stroke();
-
-          // Sensor contact point
-          const dotRadius = Math.max(2.8, 4.2 / currentCamZoom);
-          ctx.beginPath();
-          ctx.arc(endX, endY, dotRadius, 0, Math.PI * 2);
-          ctx.fillStyle = fillColor;
-          ctx.fill();
-
-          // Pulsing safety ring at contact point
-          const pulse = (Math.sin(t * 3 - i) + 1) * 0.5;
-          ctx.beginPath();
-          ctx.arc(endX, endY, dotRadius * (1.2 + pulse * 0.8), 0, Math.PI * 2);
-          ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = Math.max(0.8, 1.5 / currentCamZoom);
-          ctx.stroke();
-
-          // Sensor distance readout if zoomed in for inspection
-          if (currentCamZoom >= 2.5) {
-            ctx.fillStyle = fillColor;
-            ctx.font = `${Math.round(Math.max(8, 11 / currentCamZoom))}px monospace`;
-            ctx.textAlign = 'center';
-            ctx.fillText(`${Math.round(dist)}px`, endX + Math.cos(a) * 8, endY + Math.sin(a) * 8);
-          }
-        });
-
-        ctx.restore();
+          trailArr[j * 3] = (pt.x - LV_BOUNDS.midX) * LV_SCALE
+          trailArr[j * 3 + 1] = elev
+          trailArr[j * 3 + 2] = (pt.y - LV_BOUNDS.midY) * LV_SCALE
+        }
+        trailGeo.attributes.position.needsUpdate = true
+        trailGeo.setDrawRange(0, count)
+        trailMat.color.setHex(inspectedCar.id === state.bestCarId ? 0x00d4ff : 0xffd100)
+      } else {
+        trailGeo.setDrawRange(0, 0)
       }
 
-      ctx.restore();
-      animId = requestAnimationFrame(render);
-    };
+      // Sync 5 Live Sensor Rays for inspected active car
+      if (inspectedCar && inspectedCar.status === 'ACTIVE' && inspectedCar.sensors && state.frame > 0) {
+        const pose = resolveCarPose(inspectedCar)
+        const [ox, oy, oz] = toLV3D(pose.x, pose.y, inspectedCar.progress, 0.42)
+        SENSOR_ANGLES.forEach((a, i) => {
+          const dist = inspectedCar.sensors[i]
+          const normDist = Math.max(0, Math.min(1, dist / MAX_SENSOR_RANGE))
+          const colorHex = normDist > 0.6 ? 0x00ff88 : normDist >= 0.25 ? 0xffd600 : 0xff2d55
+          const worldAngle = pose.heading + a
+          const ex = ox + Math.cos(worldAngle) * dist * LV_SCALE
+          const ez = oz + Math.sin(worldAngle) * dist * LV_SCALE
 
-    animId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animId);
-  }, []);
+          const roObj = rayObjs[i]
+          roObj.arr[0] = ox; roObj.arr[1] = oy; roObj.arr[2] = oz
+          roObj.arr[3] = ex; roObj.arr[4] = oy; roObj.arr[5] = ez
+          roObj.geo.attributes.position.needsUpdate = true
+          roObj.mat.color.setHex(colorHex)
+          roObj.dotMat.color.setHex(colorHex)
+          roObj.dot.position.set(ex, oy, ez)
+          roObj.line.visible = true
+          roObj.dot.visible = true
+        })
+      } else {
+        rayObjs.forEach((roObj) => {
+          roObj.line.visible = false
+          roObj.dot.visible = false
+        })
+      }
 
-  return <canvas ref={canvasRef} style={{ width: '100%', height: '100%', background: 'transparent', borderRadius: 8, display: 'block' }} />;
+      // Camera Framing Modes (OVERVIEW / FOLLOW_BEST / FOLLOW_SELECTED / FREE)
+      if (mode === 'OVERVIEW') {
+        const fitDist = computeIsometricFitDistance(camera, isoDir) / z
+        desiredPos.copy(isoDir).multiplyScalar(fitDist)
+        desiredLook.set(0, 0, 0)
+      } else if (mode === 'FREE') {
+        const az = -0.49 + (pVal?.x || 0) * 0.008
+        const el = Math.max(0.22, Math.min(1.42, 0.86 - (pVal?.y || 0) * 0.006))
+        freeDir.set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).normalize()
+        const fitDist = computeIsometricFitDistance(camera, freeDir) / z
+        desiredPos.copy(freeDir).multiplyScalar(fitDist)
+        desiredLook.set(0, 0, 0)
+      } else {
+        const targetCar = followCar || state.cars[0]
+        const pose = resolveCarPose(targetCar)
+        const [fx, fy, fz] = toLV3D(pose.x, pose.y, targetCar.progress)
+        const dirX = Math.cos(pose.heading)
+        const dirZ = Math.sin(pose.heading)
+        const followDist = 26 / z
+        desiredPos.set(fx - dirX * followDist * 0.72, fy + followDist * 0.68, fz - dirZ * followDist * 0.72)
+        desiredLook.set(fx + dirX * 3.5, fy + 0.3, fz + dirZ * 3.5)
+      }
+
+      if (!hasSnappedInitial) {
+        hasSnappedInitial = true
+        camPos.copy(desiredPos)
+        camLook.copy(desiredLook)
+      } else {
+        const camAlpha = 1 - Math.exp(-9 * Math.max(dt, 0.001))
+        camPos.lerp(desiredPos, camAlpha)
+        camLook.lerp(desiredLook, camAlpha)
+      }
+
+      camera.position.copy(camPos)
+      camera.lookAt(camLook)
+      renderer.render(scene, camera)
+      animId = requestAnimationFrame(render)
+    }
+
+    animId = requestAnimationFrame(render)
+    return () => {
+      if (animId) cancelAnimationFrame(animId)
+      ro?.disconnect()
+      window.removeEventListener('resize', syncResize)
+      ringGeo.dispose()
+      dotGeo.dispose()
+      disposeObjectTree(scene)
+      renderer.dispose()
+    }
+  }, [])
+
+  return (
+    <div ref={hostRef} style={{ width: '100%', height: '100%' }}>
+      <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block', borderRadius: 8 }} />
+    </div>
+  )
 }
 
 function NetworkCanvas({ simState, selectedCarId }) {
@@ -559,7 +1127,7 @@ export default function LearningViz() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isAuto, setIsAuto] = useState(false);
   
-  const [viewMode, setViewMode] = useState('FOLLOW_BEST');
+  const [viewMode, setViewMode] = useState('OVERVIEW');
   const [simSpeed, setSimSpeed] = useState(1);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -610,7 +1178,7 @@ export default function LearningViz() {
           isBest: activeCarId === state.bestCarId,
           sensors: [...activeCar.sensors],
           status: activeCar.status,
-          progress: activeCar.progress,
+          progress: getAgentLapProgress(activeCar),
           speed: activeCar.speed,
           fitness: activeCar.fitness,
           distance: activeCar.distanceTravelled,
@@ -911,7 +1479,7 @@ export default function LearningViz() {
                       }}>
                       <span>Agent {c.id} {c.id === simState.current.bestCarId && '★'}</span>
                       <span>{c.status}</span>
-                      <span>{(c.progress*100).toFixed(0)}%</span>
+                      <span>{(getAgentLapProgress(c) * 100).toFixed(0)}%</span>
                       <span>{c.fitness.toFixed(0)}</span>
                     </div>
                   )

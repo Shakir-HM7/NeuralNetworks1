@@ -1,3 +1,5 @@
+import { publishSimState } from './xaiAdapter.js';
+
 export const TRACK_WIDTH = 16;
 export const MAX_SPEED = 200;
 export const DT = 1 / 60;
@@ -206,6 +208,10 @@ class NeuralNetwork {
   }
 }
 
+export function createNetwork(weights = null) {
+  return new NeuralNetwork(7, 4, 4, weights);
+}
+
 // Box-Muller transform for Gaussian random numbers
 function randomGaussian() {
   let u = 0, v = 0;
@@ -278,7 +284,7 @@ export function initSimulation(numCars, bestGenome = null) {
       network
     });
   }
-  return {
+  const initialState = {
     frame: 0,
     cars,
     bestCarId: 0,
@@ -286,6 +292,233 @@ export function initSimulation(numCars, bestGenome = null) {
     bestGenome: bestGenome,
     evaluated: false,
     stats: null
+  };
+  publishSimState(initialState, 'init');
+  return initialState;
+}
+
+function integrateCarPhysics(car, frame, rawSteer, throttle, brake, maxAllowedSpeed, options = {}) {
+  const { stopOnSingleLap = true, paceScale = 1 } = options;
+  let { progress, speed, cte, steerAngle, collisions, lapCount, distanceTravelled } = car;
+  const curvature = getCurvature(progress);
+
+  // Steering Physics: steer angle smoothly tracks rawSteer
+  steerAngle += (rawSteer - steerAngle) * Math.min(1, 6.0 * DT);
+  steerAngle = Math.max(-1, Math.min(1, steerAngle));
+
+  // Acceleration & Braking Dynamics
+  const driveAccel = throttle * 140;
+  const brakeDecel = (speed > 5) ? brake * 90 : 0;
+  // Base idle creep ensures cars roll forward unless brake is engaged
+  const idleRoll = (speed < 15 && brake < 0.2) ? 20 : 0;
+
+  speed += (driveAccel - brakeDecel + idleRoll) * DT;
+  speed *= 0.995; // Aerodynamic drag
+  speed = Math.max(0, Math.min(speed, maxAllowedSpeed));
+
+  const distanceStep = speed * DT;
+  const progressStep = (distanceStep / paceScale) / TRACK_LENGTH_PX;
+  distanceTravelled += distanceStep;
+
+  let newProgress = progress + progressStep;
+  let completed = false;
+  let status = 'ACTIVE';
+
+  // Check full lap completion (distance traveled >= full circuit)
+  if (stopOnSingleLap && distanceTravelled >= TRACK_LENGTH_PX * 0.98) {
+    completed = true;
+    status = 'COMPLETED';
+    lapCount++;
+    speed = 0;
+  }
+  progress = newProgress % 1.0;
+
+  // Realistic Lateral Control: Steering provides direct lateral velocity; curvature introduces inertia
+  const steeringRate = steerAngle * Math.min(1.0, speed / 20) * 1.5;
+  const inertiaDrift = -Math.sign(curvature) * Math.min(1.2, Math.pow(speed / 80, 2) * Math.abs(curvature) * 0.02);
+  cte += (steeringRate + inertiaDrift) * DT * 20;
+
+  let crashed = false;
+  let crashFrame = null;
+  let collided = false;
+
+  // Collision Detection: curb limit at (TRACK_WIDTH - 2) pixels from center
+  if (Math.abs(cte) >= TRACK_WIDTH - 2) {
+    collided = true;
+    crashed = true;
+    crashFrame = frame;
+    status = 'CRASHED';
+    cte = Math.sign(cte) * (TRACK_WIDTH - 2);
+    speed = 0;
+    collisions += 1;
+  }
+
+  return {
+    progress, progressStep, speed, cte, steerAngle, collisions, lapCount,
+    distanceTravelled, distanceStep, completed, status, crashed, crashFrame, collided
+  };
+}
+
+function wrapAngleRad(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+function projectToTrackCenterline(x, y, hintProgress) {
+  const total = TRACK_POINTS.length;
+  const centerIdx = Math.floor((((hintProgress % 1) + 1) % 1) * total);
+  let bestIdx = centerIdx;
+  let bestD2 = Infinity;
+
+  for (let offset = -12; offset <= 24; offset++) {
+    const idx = (centerIdx + offset + total) % total;
+    const dx = TRACK_POINTS[idx].x - x;
+    const dy = TRACK_POINTS[idx].y - y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      bestIdx = idx;
+    }
+  }
+
+  const pCurr = TRACK_POINTS[bestIdx];
+  const pNext = TRACK_POINTS[(bestIdx + 1) % total];
+  const sx = pNext.x - pCurr.x;
+  const sy = pNext.y - pCurr.y;
+  const sLen2 = sx * sx + sy * sy || 1;
+  const t = Math.max(0, Math.min(1, ((x - pCurr.x) * sx + (y - pCurr.y) * sy) / sLen2));
+  const progress = ((bestIdx + t) / total) % 1;
+  const ts = getTrackState(progress);
+  const cte = (x - ts.pos.x) * ts.normal.x + (y - ts.pos.y) * ts.normal.y;
+  return { progress, cte, ts };
+}
+
+export function stepRaceCar(car, frame, maxAllowedSpeed = MAX_SPEED, overrideControl = null, paceScale = 1, overtakeOffset = 0) {
+  const lookProg = car.progress + 0.018;
+  const curvature = getCurvature(lookProg);
+
+  let sensors = car.sensors;
+  let inputs = car.lastInputs;
+  let hidden = car.lastHidden;
+  let finalOutputs = car.lastOutputs;
+  let rawOutputs = car.lastRawOutputs;
+  let rawSteer, throttle, brake;
+
+  if (overrideControl) {
+    rawSteer = Math.max(-1, Math.min(1, overrideControl.rawSteer ?? 0));
+    throttle = Math.max(0, Math.min(1, overrideControl.throttle ?? 1));
+    brake = Math.max(0, Math.min(1, overrideControl.brake ?? 0));
+    finalOutputs = [Math.max(0, -rawSteer), Math.max(0, rawSteer), throttle, brake];
+    rawOutputs = finalOutputs;
+  } else {
+    const sensorAngles = [0, -Math.PI / 4, Math.PI / 4, -Math.PI / 2, Math.PI / 2];
+    sensors = sensorAngles.map(a => castSensor(car.carX, car.carY, car.heading + a));
+    inputs = [
+      sensors[0] / MAX_SENSOR_RANGE,
+      sensors[1] / MAX_SENSOR_RANGE,
+      sensors[2] / MAX_SENSOR_RANGE,
+      sensors[3] / MAX_SENSOR_RANGE,
+      sensors[4] / MAX_SENSOR_RANGE,
+      car.speed / MAX_SPEED,
+      curvature * 0.1
+    ];
+    const nnOut = car.network.forward(inputs);
+    finalOutputs = nnOut.finalOutputs;
+    hidden = nnOut.hidden;
+    rawOutputs = nnOut.rawOutputs;
+    rawSteer = finalOutputs[1] - finalOutputs[0];
+    throttle = finalOutputs[2];
+    brake = finalOutputs[3];
+  }
+
+  // Smooth steering response & longitudinal velocity
+  let steerAngle = car.steerAngle + (rawSteer - car.steerAngle) * Math.min(1, 5.5 * DT);
+  steerAngle = Math.max(-1, Math.min(1, steerAngle));
+
+  const driveAccel = throttle * 140;
+  const brakeDecel = (car.speed > 5) ? brake * 90 : 0;
+  const idleRoll = (car.speed < 15 && brake < 0.2) ? 20 : 0;
+  let speed = (car.speed + (driveAccel - brakeDecel + idleRoll) * DT) * 0.995;
+  speed = Math.max(0, Math.min(speed, maxAllowedSpeed));
+
+  // Forward-aligned rotational cornering (no sideways sliding)
+  let heading = car.heading;
+  if (overrideControl) {
+    const turnSpeedFactor = Math.min(1.0, speed / 35);
+    heading = wrapAngleRad(heading + steerAngle * turnSpeedFactor * 1.38 * DT);
+  } else {
+    const lookTs = getTrackState(lookProg);
+    const desiredOffset = Math.max(
+      -(TRACK_WIDTH - 3),
+      Math.min(TRACK_WIDTH - 3, steerAngle * (TRACK_WIDTH * 0.58) + overtakeOffset)
+    );
+    const targetX = lookTs.pos.x + lookTs.normal.x * desiredOffset;
+    const targetY = lookTs.pos.y + lookTs.normal.y * desiredOffset;
+    const desiredHeading = Math.atan2(targetY - car.carY, targetX - car.carX);
+    const angleErr = wrapAngleRad(desiredHeading - heading);
+    const maxAiTurn = 2.2;
+    const turnRate = Math.max(-maxAiTurn, Math.min(maxAiTurn, angleErr * 4.5));
+    heading = wrapAngleRad(heading + turnRate * Math.min(1, speed / 20) * DT);
+  }
+
+  const distanceStep = speed * DT;
+  const scaledStep = distanceStep / paceScale;
+  let carX = car.carX + Math.cos(heading) * scaledStep;
+  let carY = car.carY + Math.sin(heading) * scaledStep;
+
+  const proj = projectToTrackCenterline(carX, carY, car.progress);
+  let progressStep = proj.progress - car.progress;
+  if (progressStep < -0.5) progressStep += 1.0;
+  if (progressStep > 0.5) progressStep -= 1.0;
+
+  let cte = proj.cte;
+  let collisions = car.collisions || 0;
+  let collided = false;
+
+  // Enforce track boundaries cleanly (no cutting through walls)
+  const curbLimit = TRACK_WIDTH - 2;
+  if (Math.abs(cte) >= curbLimit) {
+    collided = true;
+    const clampedCte = Math.sign(cte) * (curbLimit - 0.35);
+    carX = proj.ts.pos.x + proj.ts.normal.x * clampedCte;
+    carY = proj.ts.pos.y + proj.ts.normal.y * clampedCte;
+    cte = clampedCte;
+
+    const trackHeading = Math.atan2(proj.ts.tangent.y, proj.ts.tangent.x);
+    const angleDiff = wrapAngleRad(trackHeading - heading);
+    if (Math.abs(angleDiff) > 0.55 && speed > 45) {
+      collisions += 1;
+      speed *= 0.25;
+      heading = wrapAngleRad(heading + angleDiff * 0.78);
+    } else {
+      speed *= 0.82;
+      heading = wrapAngleRad(heading + angleDiff * 0.72);
+    }
+  }
+
+  return {
+    ...car,
+    progress: proj.progress,
+    progressStep,
+    distanceStep,
+    distanceTravelled: (car.distanceTravelled || 0) + distanceStep,
+    speed,
+    cte,
+    steerAngle,
+    rawSteer,
+    carX,
+    carY,
+    heading,
+    collisions,
+    collided,
+    crashed: false,
+    status: 'ACTIVE',
+    sensors,
+    lastInputs: inputs,
+    lastHidden: hidden,
+    lastOutputs: finalOutputs,
+    lastRawOutputs: rawOutputs,
   };
 }
 
@@ -300,7 +533,7 @@ export function simulationStep(state) {
       return car;
     }
 
-    let { progress, speed, cte, steerAngle, collisions, lapCount, network, distanceTravelled, stallFrames } = car;
+    let { progress, speed, cte, steerAngle, network, stallFrames } = car;
     
     // Strict Stall Detection: speed < 0.5 km/h for > 5 seconds (300 frames)
     if (speed < 0.5) {
@@ -360,67 +593,34 @@ export function simulationStep(state) {
       maxAllowedSpeed *= 0.75;
     }
 
-    // Steering Physics: steer angle smoothly tracks rawSteer
-    steerAngle += (rawSteer - steerAngle) * Math.min(1, 6.0 * DT);
-    steerAngle = Math.max(-1, Math.min(1, steerAngle));
-
-    // Acceleration & Braking Dynamics
-    const driveAccel = throttle * 140;
-    const brakeDecel = (speed > 5) ? brake * 90 : 0;
-    // Base idle creep ensures cars roll forward unless brake is engaged
-    const idleRoll = (speed < 15 && brake < 0.2) ? 20 : 0;
-
-    speed += (driveAccel - brakeDecel + idleRoll) * DT;
-    speed *= 0.995; // Aerodynamic drag
-    speed = Math.max(0, Math.min(speed, maxAllowedSpeed));
-
-    const distanceStep = speed * DT;
-    distanceTravelled += distanceStep;
-    
-    let newProgress = progress + distanceStep / TRACK_LENGTH_PX;
-    let completed = false;
-    let status = 'ACTIVE';
-    
-    // Check full lap completion (distance traveled >= full circuit)
-    if (distanceTravelled >= TRACK_LENGTH_PX * 0.98) {
-      completed = true;
-      status = 'COMPLETED';
-      lapCount++;
-      speed = 0;
-    }
-    progress = newProgress % 1.0;
-    
-    // Realistic Lateral Control: Steering provides direct lateral velocity; curvature introduces inertia
-    const steeringRate = steerAngle * Math.min(1.0, speed / 20) * 1.5;
-    const inertiaDrift = -Math.sign(curvature) * Math.min(1.2, Math.pow(speed / 80, 2) * Math.abs(curvature) * 0.02);
-    cte += (steeringRate + inertiaDrift) * DT * 20;
-
-    let crashed = false;
-    let crashFrame = null;
-    let collided = false;
-    
-    // Collision Detection: curb limit at (TRACK_WIDTH - 2) pixels from center
-    if (Math.abs(cte) >= TRACK_WIDTH - 2) {
-      collided = true;
-      crashed = true;
-      crashFrame = state.frame;
-      status = 'CRASHED';
-      cte = Math.sign(cte) * (TRACK_WIDTH - 2);
-      speed = 0;
-      collisions += 1;
-    }
+    const phys = integrateCarPhysics(car, state.frame, rawSteer, throttle, brake, maxAllowedSpeed, {
+      stopOnSingleLap: true,
+    });
 
     // Update vehicle trail
     const trail = [...car.trail];
-    if (state.frame % 3 === 0 && !crashed) {
+    if (state.frame % 3 === 0 && !phys.crashed) {
       trail.push({ x: carX, y: carY });
       if (trail.length > 30) trail.shift();
     }
 
     return {
       ...car,
-      progress, speed, cte, steerAngle, collisions, lapCount,
-      carX, carY, heading, sensors, collided, crashed, crashFrame, completed, status, distanceTravelled, stallFrames, fitness: 0,
+      progress: phys.progress,
+      speed: phys.speed,
+      cte: phys.cte,
+      steerAngle: phys.steerAngle,
+      collisions: phys.collisions,
+      lapCount: phys.lapCount,
+      carX, carY, heading, sensors,
+      collided: phys.collided,
+      crashed: phys.crashed,
+      crashFrame: phys.crashFrame,
+      completed: phys.completed,
+      status: phys.status,
+      distanceTravelled: phys.distanceTravelled,
+      stallFrames,
+      fitness: 0,
       trail,
       lastInputs: inputs,
       lastHidden: hidden,
@@ -524,7 +724,7 @@ export function simulationStep(state) {
     bestGenome: bestNetworkWeights
   };
 
-  return {
+  const nextState = {
     frame: state.frame + 1,
     cars: nextCars,
     bestCarId,
@@ -533,4 +733,6 @@ export function simulationStep(state) {
     evaluated,
     stats
   };
+  publishSimState(nextState, 'step');
+  return nextState;
 }

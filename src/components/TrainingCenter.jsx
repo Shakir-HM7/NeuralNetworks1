@@ -1,15 +1,24 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
+import * as THREE from 'three';
+import { buildF1CarMesh, disposeObjectTree } from './race/f1Builder';
+import './TrainingCenter.css';
 
 // ============================================================
-// CONSTANTS
+// CONSTANTS — PRESERVED UNCHANGED
 // ============================================================
 const TRACK_WIDTH = 12;
 const MAX_SPEED = 200;
 const DT = 1 / 60;
 const TRAIL_LENGTH = 250;
 
+// Visual 3D scale mapping exact Training Center coordinates
+const TC_SCALE = 0.25;
+const TC_CENTER_X = 396;
+const TC_CENTER_Y = 288;
+const MAX_TRAIL_VERTS = 260;
+
 // ============================================================
-// TRACK DEFINITION — F1-inspired circuit with varied corner types
+// TRACK DEFINITION — F1-inspired circuit (PRESERVED IDENTICAL)
 // ============================================================
 const CONTROL_POINTS = [
   { x: 200, y: 520 }, { x: 350, y: 520 }, { x: 500, y: 520 },
@@ -95,7 +104,7 @@ function getCurvature(progress) {
 }
 
 // ============================================================
-// SIMULATION STEP — deterministic, epoch-aware
+// SIMULATION STEP — deterministic, epoch-aware (PRESERVED IDENTICAL)
 // ============================================================
 function simulationStep(state) {
   const epoch = state.epoch;
@@ -181,320 +190,831 @@ function simulationStep(state) {
 }
 
 // ============================================================
-// TRACK CANVAS — 2D rendering with zoom, follow, trails
+// 3D CIRCUIT BUILDER — Uses exact TRACK_POINTS & TRACK_WIDTH = 12
 // ============================================================
-function TrackCanvas({ simState, zoom, followCar }) {
-  const canvasRef = useRef(null);
-  const animRef = useRef(null);
+function getTCElevation(progress) {
+  const p = ((progress % 1) + 1) % 1;
+  return Math.sin(p * Math.PI * 4) * 1.45 + Math.cos(p * Math.PI * 6) * 0.7;
+}
 
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.clearRect(0, 0, w, h);
+function toTC3D(x, y, progress, yOff = 0) {
+  return [
+    (x - TC_CENTER_X) * TC_SCALE,
+    getTCElevation(progress) + yOff,
+    (y - TC_CENTER_Y) * TC_SCALE,
+  ];
+}
 
-    const state = simState.current;
-    const z = zoom.current;
+function createTCKerbTex() {
+  const c = document.createElement('canvas');
+  c.width = 32;
+  c.height = 64;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#e10600';
+  ctx.fillRect(0, 0, 32, 32);
+  ctx.fillStyle = '#f1f5f9';
+  ctx.fillRect(0, 32, 32, 32);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
 
-    // Base scale to fit 820x600 track area
-    const baseScale = Math.min(w / 820, h / 600);
-    const totalScale = baseScale * z;
+function createTCDarkGrassTex() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d');
 
-    ctx.save();
+  // Calibrated dark natural olive-green grass (visibly above charcoal sky in sRGB->Linear)
+  ctx.fillStyle = '#243c26';
+  ctx.fillRect(0, 0, 256, 256);
 
-    if (followCar.current && state.carX !== undefined) {
-      // Follow-car: center viewport on vehicle
-      ctx.translate(w / 2, h / 2);
-      ctx.scale(totalScale, totalScale);
-      ctx.translate(-state.carX, -state.carY);
-    } else {
-      // Normal: center track in canvas
-      ctx.translate(w / 2, h / 2);
-      ctx.scale(totalScale, totalScale);
-      ctx.translate(-410, -300);
+  // Subtle organic ground patches (moss, drier olive, deeper turf)
+  const patches = [
+    { x: 52, y: 64, r: 62, col: 'rgba(54, 86, 48, 0.50)' },
+    { x: 186, y: 52, r: 58, col: 'rgba(24, 46, 29, 0.54)' },
+    { x: 132, y: 175, r: 70, col: 'rgba(48, 78, 45, 0.44)' },
+    { x: 218, y: 210, r: 50, col: 'rgba(28, 52, 34, 0.48)' },
+    { x: 30, y: 214, r: 46, col: 'rgba(58, 90, 50, 0.42)' },
+  ];
+  patches.forEach((pt) => {
+    const grad = ctx.createRadialGradient(pt.x, pt.y, 4, pt.x, pt.y, pt.r);
+    grad.addColorStop(0, pt.col);
+    grad.addColorStop(1, 'transparent');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+  });
+
+  // Deterministic grass blade / soil micro-texture
+  for (let i = 0; i < 4200; i++) {
+    const x = (i * 79 + (i % 7) * 13) % 256;
+    const y = (i * 131 + (i % 5) * 17) % 256;
+    const shade = i % 4;
+    ctx.fillStyle =
+      shade === 0
+        ? 'rgba(66, 102, 56, 0.44)'
+        : shade === 1
+          ? 'rgba(22, 40, 26, 0.50)'
+          : shade === 2
+            ? 'rgba(52, 82, 46, 0.36)'
+            : 'rgba(30, 56, 38, 0.40)';
+    ctx.fillRect(x, y, 2, i % 3 === 0 ? 3 : 2);
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function createCyanGlowDiscTex() {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createRadialGradient(64, 64, 2, 64, 64, 62);
+  grad.addColorStop(0, 'rgba(0, 212, 255, 0.72)');
+  grad.addColorStop(0.35, 'rgba(0, 174, 255, 0.32)');
+  grad.addColorStop(0.75, 'rgba(0, 130, 220, 0.08)');
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function buildRollingTerrain3D(samples, wallOff, grassTex) {
+  const envGroup = new THREE.Group();
+  const width = 360;
+  const depth = 280;
+  const segX = 108;
+  const segZ = 84;
+  const cols = segX + 1;
+
+  const geo = new THREE.PlaneGeometry(width, depth, segX, segZ);
+  geo.rotateX(-Math.PI / 2);
+
+  const posAttr = geo.attributes.position;
+  const uvAttr = geo.attributes.uv;
+  const count = posAttr.count;
+  const colors = new Float32Array(count * 3);
+  const distGrid = new Float32Array(count);
+
+  // Subsample track centerline for fast exact nearest-point evaluation
+  const stride = Math.max(1, Math.floor(samples.length / 180));
+  const trackRefs = [];
+  for (let i = 0; i < samples.length; i += stride) {
+    trackRefs.push(samples[i]);
+  }
+
+  for (let i = 0; i < count; i++) {
+    const vx = posAttr.getX(i);
+    const vz = posAttr.getZ(i);
+
+    let minDistSq = Infinity;
+    let nearestY = 0;
+    for (let j = 0; j < trackRefs.length; j++) {
+      const s = trackRefs[j];
+      const dx = vx - s.cx;
+      const dz = vz - s.cz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < minDistSq) {
+        minDistSq = d2;
+        nearestY = s.cy;
+      }
     }
+    const dTrack = Math.sqrt(minDistSq);
+    distGrid[i] = dTrack;
 
-    // --- Background: grass ---
-    ctx.fillStyle = '#060d06';
-    ctx.fillRect(-100, -100, 1020, 800);
+    // Gentle multi-octave rolling terrain height outside track barriers
+    const hillWave =
+      Math.sin(vx * 0.026 + 0.4) * Math.cos(vz * 0.031 - 0.3) * 2.55 +
+      Math.sin(vx * 0.055 - vz * 0.044 + 1.1) * 1.15 +
+      Math.cos(vx * 0.017 + vz * 0.021 + 2.2) * 1.55;
 
-    // --- Runoff zone (gravel) ---
-    ctx.beginPath();
-    TRACK_POINTS.forEach(function(p, i) {
-      if (i === 0) ctx.moveTo(p.x, p.y);
-      else ctx.lineTo(p.x, p.y);
-    });
-    ctx.closePath();
-    ctx.strokeStyle = '#0f0f0f';
-    ctx.lineWidth = TRACK_WIDTH * 3.5;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.stroke();
+    // Softly elevate distant horizon hills for 3D depth while keeping foreground clear for 3D ISO camera
+    const radialDist = Math.hypot(vx * 0.78, vz);
+    const horizonLift = smoothstep(58, 125, radialDist) * 2.2;
+    const foregroundAtten = vz > 24 ? 0.46 : 1.0;
 
-    // --- Track surface ---
-    ctx.strokeStyle = '#181818';
-    ctx.lineWidth = TRACK_WIDTH * 2;
-    ctx.stroke();
+    // Smooth blend from track skirt (safely tucked beneath road/kerbs/verges) to outer hills
+    const outerBlend = smoothstep(wallOff + 1.4, wallOff + 16.5, dTrack);
+    const rawHillY = (hillWave * foregroundAtten + horizonLift * (vz > 32 ? 0.3 : 1.0));
+    const y = (nearestY - 0.65) * (1 - outerBlend) + (rawHillY - 0.55) * outerBlend;
 
-    // --- Subtle grid pattern on track ---
-    ctx.save();
-    ctx.globalAlpha = 0.04;
-    ctx.strokeStyle = '#444';
-    ctx.lineWidth = 0.5;
-    for (let gx = -50; gx < 850; gx += 20) {
-      ctx.beginPath();
-      ctx.moveTo(gx, -50);
-      ctx.lineTo(gx, 650);
-      ctx.stroke();
+    posAttr.setY(i, y);
+
+    // Tile grass texture crisply across large ground expanse
+    uvAttr.setXY(i, uvAttr.getX(i) * 22, uvAttr.getY(i) * 17);
+
+    // Subtle elevation-based linear vertex tint (1.0 near skirt to blend cleanly with trackside grass strips)
+    const hNorm = Math.max(-1, Math.min(1, y / 4.2));
+    const shade = 0.78 + smoothstep(-0.7, 0.9, hNorm) * 0.46;
+    const skirtFade = smoothstep(wallOff + 2.0, wallOff + 12.0, dTrack);
+    const rTint = 1.0 + skirtFade * (shade * 0.98 - 1.0);
+    const gTint = 1.0 + skirtFade * (shade * 1.06 - 1.0);
+    const bTint = 1.0 + skirtFade * (shade * 0.88 - 1.0);
+    colors[i * 3] = rTint;
+    colors[i * 3 + 1] = gTint;
+    colors[i * 3 + 2] = bTint;
+  }
+
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+
+  const terrainMat = new THREE.MeshStandardMaterial({
+    map: grassTex,
+    vertexColors: true,
+    roughness: 0.94,
+    metalness: 0.02,
+  });
+  const terrainMesh = new THREE.Mesh(geo, terrainMat);
+  terrainMesh.receiveShadow = true;
+  envGroup.add(terrainMesh);
+
+  // Marching-squares topographical iso-contours strictly outside barriers
+  const contourLevels = [-2.4, -1.0, 0.4, 1.8, 3.2, 4.6];
+  const contourPts = [];
+  const minContourDist = wallOff + 2.4;
+
+  const pushInterp = (iA, iB, level) => {
+    const yA = posAttr.getY(iA);
+    const yB = posAttr.getY(iB);
+    const denom = yB - yA;
+    const t = Math.abs(denom) < 1e-5 ? 0.5 : Math.max(0, Math.min(1, (level - yA) / denom));
+    contourPts.push(
+      posAttr.getX(iA) + (posAttr.getX(iB) - posAttr.getX(iA)) * t,
+      yA + denom * t + 0.055,
+      posAttr.getZ(iA) + (posAttr.getZ(iB) - posAttr.getZ(iA)) * t
+    );
+  };
+
+  for (let r = 0; r < segZ; r++) {
+    for (let c = 0; c < segX; c++) {
+      const i0 = r * cols + c;
+      const i1 = i0 + 1;
+      const i2 = i0 + cols + 1;
+      const i3 = i0 + cols;
+      if (
+        distGrid[i0] < minContourDist ||
+        distGrid[i1] < minContourDist ||
+        distGrid[i2] < minContourDist ||
+        distGrid[i3] < minContourDist
+      ) {
+        continue;
+      }
+      const ys = [posAttr.getY(i0), posAttr.getY(i1), posAttr.getY(i2), posAttr.getY(i3)];
+      const corners = [i0, i1, i2, i3];
+      for (let lIdx = 0; lIdx < contourLevels.length; lIdx++) {
+        const level = contourLevels[lIdx];
+        const hits = [];
+        for (let e = 0; e < 4; e++) {
+          const next = (e + 1) & 3;
+          if ((ys[e] < level && ys[next] >= level) || (ys[next] < level && ys[e] >= level)) {
+            hits.push([corners[e], corners[next]]);
+          }
+        }
+        if (hits.length === 2) {
+          pushInterp(hits[0][0], hits[0][1], level);
+          pushInterp(hits[1][0], hits[1][1], level);
+        } else if (hits.length === 4) {
+          pushInterp(hits[0][0], hits[0][1], level);
+          pushInterp(hits[1][0], hits[1][1], level);
+          pushInterp(hits[2][0], hits[2][1], level);
+          pushInterp(hits[3][0], hits[3][1], level);
+        }
+      }
     }
-    for (let gy = -50; gy < 650; gy += 20) {
-      ctx.beginPath();
-      ctx.moveTo(-50, gy);
-      ctx.lineTo(850, gy);
-      ctx.stroke();
-    }
-    ctx.restore();
+  }
 
-    // --- Curbs ---
-    var step = 4;
-    for (var ci = 0; ci < TRACK_POINTS.length; ci += step) {
-      var cs = getTrackState(ci / TRACK_POINTS.length);
-      var cBlock = Math.floor(ci / 8) % 2;
-      // Left curb (red/white)
-      ctx.fillStyle = cBlock === 0 ? '#cc2244' : '#dddddd';
-      ctx.fillRect(
-        cs.pos.x + cs.normal.x * TRACK_WIDTH - 2,
-        cs.pos.y + cs.normal.y * TRACK_WIDTH - 2,
-        4, 4
-      );
-      // Right curb (blue/white)
-      ctx.fillStyle = cBlock === 0 ? '#2266cc' : '#dddddd';
-      ctx.fillRect(
-        cs.pos.x - cs.normal.x * TRACK_WIDTH - 2,
-        cs.pos.y - cs.normal.y * TRACK_WIDTH - 2,
-        4, 4
-      );
-    }
+  if (contourPts.length >= 6) {
+    const contourGeo = new THREE.BufferGeometry();
+    contourGeo.setAttribute('position', new THREE.Float32BufferAttribute(contourPts, 3));
+    const contourMat = new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.22 });
+    envGroup.add(new THREE.LineSegments(contourGeo, contourMat));
+  }
 
-    // --- Optimal reference path (cyan dashed center line) ---
-    ctx.setLineDash([6, 10]);
-    ctx.strokeStyle = 'rgba(0,200,220,0.25)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    TRACK_POINTS.forEach(function(p, i) {
-      if (i === 0) ctx.moveTo(p.x, p.y);
-      else ctx.lineTo(p.x, p.y);
-    });
-    ctx.closePath();
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // --- Start/Finish line ---
-    var sfS = getTrackState(0.08);
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.moveTo(sfS.pos.x + sfS.normal.x * TRACK_WIDTH, sfS.pos.y + sfS.normal.y * TRACK_WIDTH);
-    ctx.lineTo(sfS.pos.x - sfS.normal.x * TRACK_WIDTH, sfS.pos.y - sfS.normal.y * TRACK_WIDTH);
-    ctx.stroke();
-    // Checkered pattern on start line
-    ctx.fillStyle = '#fff';
-    for (var sq = -TRACK_WIDTH; sq < TRACK_WIDTH; sq += 3) {
-      if (Math.floor(sq / 3) % 2 === 0) {
-        ctx.fillRect(
-          sfS.pos.x + sfS.normal.x * sq - 1.5,
-          sfS.pos.y + sfS.normal.y * sq - 1.5,
-          3, 3
+  // Faint surface-hugging engineering reference grid strictly outside barriers
+  const gridPts = [];
+  const minGridDist = wallOff + 3.2;
+  for (let r = 0; r <= segZ; r += 6) {
+    for (let c = 0; c < segX; c++) {
+      const a = r * cols + c;
+      const b = a + 1;
+      if (distGrid[a] >= minGridDist && distGrid[b] >= minGridDist) {
+        gridPts.push(
+          posAttr.getX(a), posAttr.getY(a) + 0.04, posAttr.getZ(a),
+          posAttr.getX(b), posAttr.getY(b) + 0.04, posAttr.getZ(b)
         );
       }
     }
-
-    // --- Best trail (purple) ---
-    if (state.bestTrail && state.bestTrail.length > 2) {
-      ctx.beginPath();
-      ctx.strokeStyle = 'rgba(160,80,220,0.4)';
-      ctx.lineWidth = 2;
-      state.bestTrail.forEach(function(p, i) {
-        if (i === 0) ctx.moveTo(p.x, p.y);
-        else ctx.lineTo(p.x, p.y);
-      });
-      ctx.stroke();
-    }
-
-    // --- Current trail (white, fading) ---
-    var trail = state.trail;
-    if (trail && trail.length > 2) {
-      for (var ti = 1; ti < trail.length; ti++) {
-        var alpha = (ti / trail.length) * 0.6;
-        ctx.strokeStyle = 'rgba(255,255,255,' + alpha.toFixed(3) + ')';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(trail[ti - 1].x, trail[ti - 1].y);
-        ctx.lineTo(trail[ti].x, trail[ti].y);
-        ctx.stroke();
+  }
+  for (let c = 0; c <= segX; c += 6) {
+    for (let r = 0; r < segZ; r++) {
+      const a = r * cols + c;
+      const b = a + cols;
+      if (distGrid[a] >= minGridDist && distGrid[b] >= minGridDist) {
+        gridPts.push(
+          posAttr.getX(a), posAttr.getY(a) + 0.04, posAttr.getZ(a),
+          posAttr.getX(b), posAttr.getY(b) + 0.04, posAttr.getZ(b)
+        );
       }
     }
+  }
+  if (gridPts.length >= 6) {
+    const gridGeo = new THREE.BufferGeometry();
+    gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(gridPts, 3));
+    const gridMat = new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.085 });
+    envGroup.add(new THREE.LineSegments(gridGeo, gridMat));
+  }
 
-    // --- Vehicle ---
-    var heading = Math.atan2(state.trackTangent.y, state.trackTangent.x);
-    ctx.save();
-    ctx.translate(state.carX || 0, state.carY || 0);
-    ctx.rotate(heading);
+  return envGroup;
+}
 
-    // Shadow
-    ctx.fillStyle = 'rgba(0,0,0,0.3)';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 15, 7, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Main body
-    ctx.fillStyle = '#00dd77';
-    ctx.beginPath();
-    ctx.moveTo(14, 0);
-    ctx.lineTo(8, -3);
-    ctx.lineTo(-8, -3.5);
-    ctx.lineTo(-13, -2.5);
-    ctx.lineTo(-13, 2.5);
-    ctx.lineTo(-8, 3.5);
-    ctx.lineTo(8, 3);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = '#00aa55';
-    ctx.lineWidth = 0.5;
-    ctx.stroke();
-
-    // Nose cone
-    ctx.fillStyle = '#00bb66';
-    ctx.beginPath();
-    ctx.moveTo(14, 0);
-    ctx.lineTo(10, -1.5);
-    ctx.lineTo(10, 1.5);
-    ctx.closePath();
-    ctx.fill();
-
-    // Cockpit (dark oval)
-    ctx.fillStyle = '#003322';
-    ctx.beginPath();
-    ctx.ellipse(-1, 0, 3.5, 2, 0, 0, Math.PI * 2);
-    ctx.fill();
-    // Halo
-    ctx.strokeStyle = '#005533';
-    ctx.lineWidth = 0.8;
-    ctx.beginPath();
-    ctx.arc(-1, 0, 3, -0.8, 0.8);
-    ctx.stroke();
-
-    // Front wing
-    ctx.fillStyle = '#008844';
-    ctx.fillRect(11, -6, 1.5, 12);
-    // Front wing endplates
-    ctx.fillStyle = '#006633';
-    ctx.fillRect(10.5, -6.5, 2.5, 1.5);
-    ctx.fillRect(10.5, 5, 2.5, 1.5);
-
-    // Rear wing
-    ctx.fillStyle = '#008844';
-    ctx.fillRect(-14, -5, 1.5, 10);
-    // Rear wing supports
-    ctx.fillStyle = '#004422';
-    ctx.fillRect(-13, -3.5, 0.8, 1);
-    ctx.fillRect(-13, 2.5, 0.8, 1);
-
-    // Front wheels (turn with steering)
-    var fwAngle = state.steerAngle * 0.4;
-    // Left front
-    ctx.save();
-    ctx.translate(7, -5.5);
-    ctx.rotate(fwAngle);
-    ctx.fillStyle = '#222';
-    ctx.fillRect(-2, -1.2, 4, 2.4);
-    ctx.strokeStyle = '#444';
-    ctx.lineWidth = 0.3;
-    ctx.strokeRect(-2, -1.2, 4, 2.4);
-    ctx.restore();
-    // Right front
-    ctx.save();
-    ctx.translate(7, 5.5);
-    ctx.rotate(fwAngle);
-    ctx.fillStyle = '#222';
-    ctx.fillRect(-2, -1.2, 4, 2.4);
-    ctx.strokeStyle = '#444';
-    ctx.lineWidth = 0.3;
-    ctx.strokeRect(-2, -1.2, 4, 2.4);
-    ctx.restore();
-
-    // Rear wheels
-    ctx.fillStyle = '#222';
-    ctx.fillRect(-11, -7, 5, 2.8);
-    ctx.fillRect(-11, 4.2, 5, 2.8);
-    ctx.strokeStyle = '#444';
-    ctx.lineWidth = 0.3;
-    ctx.strokeRect(-11, -7, 5, 2.8);
-    ctx.strokeRect(-11, 4.2, 5, 2.8);
-
-    // Brake lights (glow when braking)
-    if (state.outputs && state.outputs[3] > 0.1) {
-      var brakeAlpha = Math.min(1, state.outputs[3] * 2);
-      ctx.fillStyle = 'rgba(255,30,30,' + brakeAlpha.toFixed(2) + ')';
-      ctx.fillRect(-13.5, -4, 1, 2);
-      ctx.fillRect(-13.5, 2, 1, 2);
-      // Brake light glow
-      ctx.shadowColor = '#ff2020';
-      ctx.shadowBlur = 8 * brakeAlpha;
-      ctx.fillRect(-13.5, -4, 1, 2);
-      ctx.fillRect(-13.5, 2, 1, 2);
-      ctx.shadowBlur = 0;
+function buildTCStrip(samples, offIn, offOut, yIn, yOut, uvScale = 0.25) {
+  const pos = [];
+  const uvs = [];
+  const idx = [];
+  let dist = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    if (i > 0) dist += Math.hypot(s.cx - samples[i - 1].cx, s.cz - samples[i - 1].cz);
+    pos.push(s.cx + s.nx * offIn, s.cy + yIn, s.cz + s.nz * offIn);
+    pos.push(s.cx + s.nx * offOut, s.cy + yOut, s.cz + s.nz * offOut);
+    const v = dist * uvScale;
+    uvs.push(0, v, 1, v);
+    if (i < samples.length - 1) {
+      const b = i * 2;
+      idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
     }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
 
-    // Sensor rays
-    var dL = state.inputs ? state.inputs[0] : 6;
-    var dR = state.inputs ? state.inputs[1] : 6;
-    ctx.globalAlpha = 0.4;
-    ctx.strokeStyle = '#ff2d55';
-    ctx.lineWidth = 0.6;
-    ctx.beginPath();
-    ctx.moveTo(10, 0);
-    ctx.lineTo(10, -Math.max(1, dL * 1.5));
-    ctx.stroke();
-    ctx.strokeStyle = '#00aaff';
-    ctx.beginPath();
-    ctx.moveTo(10, 0);
-    ctx.lineTo(10, Math.max(1, dR * 1.5));
-    ctx.stroke();
-    ctx.globalAlpha = 1;
+function buildTCWall(samples, off, height, yBase) {
+  const pos = [];
+  const idx = [];
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const x = s.cx + s.nx * off;
+    const z = s.cz + s.nz * off;
+    pos.push(x, s.cy + yBase, z, x, s.cy + yBase + height, z);
+    if (i < samples.length - 1) {
+      const b = i * 2;
+      idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
 
-    ctx.restore(); // car transform
-    ctx.restore(); // main transform
+function buildTrainingCircuit3D() {
+  const group = new THREE.Group();
+  const total = TRACK_POINTS.length;
+  const samples = [];
+  const centerLinePts = [];
 
-    animRef.current = requestAnimationFrame(draw);
+  for (let i = 0; i <= total; i++) {
+    const p = (i % total) / total;
+    const ts = getTrackState(p);
+    const [cx, cy, cz] = toTC3D(ts.pos.x, ts.pos.y, p);
+    samples.push({ p, cx, cy, cz, nx: ts.normal.x, nz: ts.normal.y, tx: ts.tangent.x, tz: ts.tangent.y });
+    centerLinePts.push(new THREE.Vector3(cx, cy + 0.05, cz));
+  }
+
+  const halfRoad = TRACK_WIDTH * TC_SCALE; // 3.0
+  const kerbOut = halfRoad + 0.55;
+  const wallOff = halfRoad + 1.4;
+  const grassOut = halfRoad + 7.5;
+
+  // 1. Road Asphalt
+  const roadMat = new THREE.MeshStandardMaterial({
+    color: '#202636',
+    roughness: 0.78,
+    metalness: 0.14,
+    side: THREE.DoubleSide,
+  });
+  const roadMesh = new THREE.Mesh(buildTCStrip(samples, -halfRoad, halfRoad, 0.02, 0.02), roadMat);
+  roadMesh.receiveShadow = true;
+  group.add(roadMesh);
+
+  // 2. Red & White Racing Kerbs
+  const kerbTex = createTCKerbTex();
+  const kerbMat = new THREE.MeshStandardMaterial({
+    map: kerbTex,
+    roughness: 0.55,
+    metalness: 0.05,
+    side: THREE.DoubleSide,
+  });
+  group.add(new THREE.Mesh(buildTCStrip(samples, halfRoad, kerbOut, 0.045, 0.03, 0.55), kerbMat));
+  group.add(new THREE.Mesh(buildTCStrip(samples, -kerbOut, -halfRoad, 0.03, 0.045, 0.55), kerbMat));
+
+  // 3. Natural Dark Olive-Green 3D Landscape, Iso-Contours & Trackside Sensor Beacons
+  const grassTex = createTCDarkGrassTex();
+  const grassMat = new THREE.MeshStandardMaterial({
+    map: grassTex,
+    roughness: 0.94,
+    metalness: 0.02,
+    side: THREE.DoubleSide,
+  });
+  const outerGrassMesh = new THREE.Mesh(buildTCStrip(samples, kerbOut, grassOut, 0.0, -0.46, 0.16), grassMat);
+  outerGrassMesh.receiveShadow = true;
+  const innerGrassMesh = new THREE.Mesh(buildTCStrip(samples, -grassOut, -kerbOut, -0.52, 0.0, 0.16), grassMat);
+  innerGrassMesh.receiveShadow = true;
+  group.add(outerGrassMesh);
+  group.add(innerGrassMesh);
+
+  group.add(buildRollingTerrain3D(samples, wallOff, grassTex));
+
+  // Perimeter Iso-Elevation Lines outside barriers (never overlapping road)
+  const contourMat = new THREE.LineBasicMaterial({ color: '#2ea8cc', transparent: true, opacity: 0.28 });
+  [
+    { off: wallOff + 2.2, yOff: -0.14 },
+    { off: wallOff + 5.2, yOff: -0.34 },
+  ].forEach((cSpec) => {
+    const cPts = samples.map((s) => new THREE.Vector3(s.cx + s.nx * cSpec.off, s.cy + cSpec.yOff, s.cz + s.nz * cSpec.off));
+    group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(cPts), contourMat));
+  });
+
+  // Minimal Trackside Engineering Bollards & Sensor Beacons (strictly outside barriers)
+  const bollardStep = 28;
+  const bollardCount = Math.floor(samples.length / bollardStep);
+  const bollardBaseGeo = new THREE.BoxGeometry(0.28, 0.52, 0.28);
+  const bollardBaseMat = new THREE.MeshStandardMaterial({ color: '#141e30', metalness: 0.55, roughness: 0.45 });
+  const bollardCapGeo = new THREE.BoxGeometry(0.3, 0.08, 0.3);
+  const bollardCapMat = new THREE.MeshBasicMaterial({ color: '#00c8ff', transparent: true, opacity: 0.72 });
+  const bollardInst = new THREE.InstancedMesh(bollardBaseGeo, bollardBaseMat, bollardCount);
+  const capInst = new THREE.InstancedMesh(bollardCapGeo, bollardCapMat, bollardCount);
+  const bDummy = new THREE.Object3D();
+  let bIdx = 0;
+  for (let i = 0; i < samples.length && bIdx < bollardCount; i += bollardStep) {
+    const s = samples[i];
+    const off = wallOff + 1.35;
+    const yaw = Math.atan2(s.tx, s.tz);
+    bDummy.position.set(s.cx + s.nx * off, s.cy + 0.14, s.cz + s.nz * off);
+    bDummy.rotation.set(0, yaw, 0);
+    bDummy.updateMatrix();
+    bollardInst.setMatrixAt(bIdx, bDummy.matrix);
+
+    bDummy.position.set(s.cx + s.nx * off, s.cy + 0.42, s.cz + s.nz * off);
+    bDummy.updateMatrix();
+    capInst.setMatrixAt(bIdx, bDummy.matrix);
+    bIdx++;
+  }
+  bollardInst.count = bIdx;
+  capInst.count = bIdx;
+  group.add(bollardInst);
+  group.add(capInst);
+
+  // Intentional Cyan Telemetry Beacons with subtle radial ground glow pads outside barriers
+  const glowTex = createCyanGlowDiscTex();
+  const glowPadMat = new THREE.MeshBasicMaterial({
+    map: glowTex,
+    transparent: true,
+    opacity: 0.42,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const mastGeo = new THREE.CylinderGeometry(0.08, 0.13, 1.35, 8);
+  const mastMat = new THREE.MeshStandardMaterial({ color: '#182438', metalness: 0.65, roughness: 0.35 });
+  const beaconTipGeo = new THREE.CylinderGeometry(0.14, 0.14, 0.22, 10);
+  const beaconTipMat = new THREE.MeshBasicMaterial({ color: '#00e5ff' });
+  [0.08, 0.22, 0.413, 0.56, 0.746, 0.89].forEach((prog) => {
+    const ts = getTrackState(prog);
+    const bOff = wallOff + 2.05;
+    const [bx, by, bz] = toTC3D(ts.pos.x + ts.normal.x * (bOff / TC_SCALE), ts.pos.y + ts.normal.y * (bOff / TC_SCALE), prog, -0.14);
+
+    const mast = new THREE.Mesh(mastGeo, mastMat);
+    mast.position.set(bx, by + 0.65, bz);
+    group.add(mast);
+
+    const tip = new THREE.Mesh(beaconTipGeo, beaconTipMat);
+    tip.position.set(bx, by + 1.38, bz);
+    group.add(tip);
+
+    const glowDisc = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 3.4), glowPadMat);
+    glowDisc.position.set(bx, by + 0.06, bz);
+    glowDisc.rotation.x = -Math.PI / 2;
+    glowDisc.renderOrder = 2;
+    group.add(glowDisc);
+  });
+
+  // Faint cyan engineering sector pads outside the perimeter barrier
+  const padMat = new THREE.MeshBasicMaterial({ color: '#00c8ff', transparent: true, opacity: 0.34, side: THREE.DoubleSide });
+  [0.08, 0.413, 0.746].forEach((prog) => {
+    const ts = getTrackState(prog);
+    const padOff = wallOff + 1.25;
+    const [px, py, pz] = toTC3D(ts.pos.x + ts.normal.x * (padOff / TC_SCALE), ts.pos.y + ts.normal.y * (padOff / TC_SCALE), prog, -0.05);
+    const pad = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.55), padMat);
+    pad.position.set(px, py, pz);
+    pad.rotation.order = 'YXZ';
+    pad.rotation.y = Math.atan2(ts.tangent.x, ts.tangent.y);
+    pad.rotation.x = -Math.PI / 2;
+    group.add(pad);
+  });
+
+  // 4. Trackside Steel Barriers with subtle electric blue / red edge accents
+  const wallMat = new THREE.MeshStandardMaterial({ color: '#4b5873', roughness: 0.45, metalness: 0.6, side: THREE.DoubleSide });
+  group.add(new THREE.Mesh(buildTCWall(samples, wallOff, 0.48, 0.05), wallMat));
+  group.add(new THREE.Mesh(buildTCWall(samples, -wallOff, 0.48, 0.05), wallMat));
+
+  const blueRail = new THREE.MeshBasicMaterial({ color: '#00a8ff', side: THREE.DoubleSide });
+  const redRail = new THREE.MeshBasicMaterial({ color: '#e10600', side: THREE.DoubleSide });
+  group.add(new THREE.Mesh(buildTCWall(samples, wallOff, 0.08, 0.53), blueRail));
+  group.add(new THREE.Mesh(buildTCWall(samples, -wallOff, 0.08, 0.53), redRail));
+
+  // 5. Blue Reference Racing Line (Centerline)
+  const refLineGeo = new THREE.BufferGeometry().setFromPoints(centerLinePts);
+  const refLineMat = new THREE.LineBasicMaterial({ color: '#00a8ff', transparent: true, opacity: 0.58 });
+  group.add(new THREE.Line(refLineGeo, refLineMat));
+
+  // 6. Yellow Cornering / Braking Zones derived strictly from actual getCurvature()
+  const cornerVerts = [];
+  for (let i = 0; i < total; i++) {
+    const p = i / total;
+    if (Math.abs(getCurvature(p)) > 1.35) {
+      const s = samples[i];
+      cornerVerts.push(
+        s.cx + s.nx * (halfRoad - 0.35), s.cy + 0.06, s.cz + s.nz * (halfRoad - 0.35),
+        s.cx - s.nx * (halfRoad - 0.35), s.cy + 0.06, s.cz - s.nz * (halfRoad - 0.35)
+      );
+    }
+  }
+  if (cornerVerts.length > 0) {
+    const cGeo = new THREE.BufferGeometry();
+    cGeo.setAttribute('position', new THREE.Float32BufferAttribute(cornerVerts, 3));
+    group.add(new THREE.LineSegments(cGeo, new THREE.LineBasicMaterial({ color: '#ffd100', transparent: true, opacity: 0.4 })));
+  }
+
+  // 7. Start/Finish Line (0.08) + Sector Divisions (0.413, 0.746)
+  [0.08, 0.413, 0.746].forEach((prog, idx) => {
+    const ts = getTrackState(prog);
+    const [sx, sy, sz] = toTC3D(ts.pos.x, ts.pos.y, prog, 0.06);
+    const yaw = Math.atan2(ts.tangent.x, ts.tangent.y);
+    const strip = new THREE.Mesh(
+      new THREE.PlaneGeometry(halfRoad * 2, idx === 0 ? 1.1 : 0.45),
+      new THREE.MeshBasicMaterial({
+        color: idx === 0 ? '#ffffff' : '#ffd100',
+        transparent: true,
+        opacity: idx === 0 ? 0.85 : 0.5,
+        side: THREE.DoubleSide,
+      })
+    );
+    strip.position.set(sx, sy, sz);
+    strip.rotation.order = 'YXZ';
+    strip.rotation.y = yaw;
+    strip.rotation.x = -Math.PI / 2;
+    group.add(strip);
+  });
+
+  // Start/Finish Engineering Gantry
+  const sf = getTrackState(0.08);
+  const [gx, gy, gz] = toTC3D(sf.pos.x, sf.pos.y, 0.08, 0);
+  const gantry = new THREE.Group();
+  gantry.position.set(gx, gy, gz);
+  gantry.rotation.y = Math.atan2(sf.tangent.x, sf.tangent.y);
+  const gMat = new THREE.MeshStandardMaterial({ color: '#111a2e', metalness: 0.7, roughness: 0.35 });
+  const postL = new THREE.Mesh(new THREE.BoxGeometry(0.32, 3.2, 0.4), gMat);
+  postL.position.set(-halfRoad - 0.5, 1.6, 0);
+  const postR = new THREE.Mesh(new THREE.BoxGeometry(0.32, 3.2, 0.4), gMat);
+  postR.position.set(halfRoad + 0.5, 1.6, 0);
+  const span = new THREE.Mesh(new THREE.BoxGeometry(halfRoad * 2 + 1.3, 0.5, 0.42), gMat);
+  span.position.set(0, 3.05, 0);
+  const stripe = new THREE.Mesh(
+    new THREE.BoxGeometry(halfRoad * 2 + 1.0, 0.1, 0.46),
+    new THREE.MeshBasicMaterial({ color: '#e10600' })
+  );
+  stripe.position.set(0, 3.3, 0);
+  gantry.add(postL, postR, span, stripe);
+  group.add(gantry);
+
+  return group;
+}
+
+// ============================================================
+// 3D CIRCUIT CANVAS — Synchronized with simState, zoom, followCar
+// ============================================================
+function TrackCanvas({ simState, zoom, followCar, camAngle }) {
+  const hostRef = useRef(null);
+  const canvasRef = useRef(null);
+  const camAngleRef = useRef(camAngle);
+  useEffect(() => {
+    camAngleRef.current = camAngle;
+  }, [camAngle]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    const canvas = canvasRef.current;
+    if (!host || !canvas) return;
+
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#07101b');
+    scene.fog = new THREE.Fog('#07101b', 220, 480);
+
+    const camera = new THREE.PerspectiveCamera(42, 16 / 10, 0.5, 650);
+
+    // Lighting
+    scene.add(new THREE.HemisphereLight('#8ecae6', '#182b1d', 1.05));
+    const dirLight = new THREE.DirectionalLight('#fff6ea', 1.5);
+    dirLight.position.set(55, 110, 45);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.width = 1024;
+    dirLight.shadow.mapSize.height = 1024;
+    dirLight.shadow.camera.near = 10;
+    dirLight.shadow.camera.far = 260;
+    dirLight.shadow.camera.left = -105;
+    dirLight.shadow.camera.right = 105;
+    dirLight.shadow.camera.top = 80;
+    dirLight.shadow.camera.bottom = -80;
+    scene.add(dirLight);
+
+    // Circuit
+    const circuit = buildTrainingCircuit3D();
+    scene.add(circuit);
+
+    // 3D Red Bull Racing-inspired F1 Car (reused from f1Builder)
+    const f1Car = buildF1CarMesh('human');
+    f1Car.root.scale.setScalar(0.66);
+    scene.add(f1Car.root);
+
+    // Rear brake glow accent light mesh
+    const brakeGlow = new THREE.Mesh(
+      new THREE.BoxGeometry(0.32, 0.16, 0.1),
+      new THREE.MeshBasicMaterial({ color: '#ff1e38', transparent: true, opacity: 0 })
+    );
+    brakeGlow.position.set(0, 0.35, -2.52);
+    f1Car.root.add(brakeGlow);
+
+    // Pre-allocated dynamic Red Current Trail & Yellow Best Trail
+    const makeDynamicLine = (colorHex) => {
+      const arr = new Float32Array(MAX_TRAIL_VERTS * 3);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+      geo.setDrawRange(0, 0);
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 }));
+      line.frustumCulled = false;
+      scene.add(line);
+      return { arr, geo };
+    };
+    const currTrailLine = makeDynamicLine('#e10600'); // Red: current trajectory
+    const bestTrailLine = makeDynamicLine('#ffd100'); // Yellow: best lap reference
+
+    // Lateral distance sensor rays (matching Dist Left / Dist Right)
+    const rayArr = new Float32Array(12); // 2 lines × 2 pts × 3 floats
+    const rayGeo = new THREE.BufferGeometry();
+    rayGeo.setAttribute('position', new THREE.BufferAttribute(rayArr, 3));
+    const rayMat = new THREE.LineBasicMaterial({ color: '#00a8ff', transparent: true, opacity: 0.75 });
+    const rayLines = new THREE.LineSegments(rayGeo, rayMat);
+    rayLines.frustumCulled = false;
+    scene.add(rayLines);
+
+    const syncResize = () => {
+      const rect = host.getBoundingClientRect();
+      const w = Math.max(1, Math.round(rect.width));
+      const h = Math.max(1, Math.round(rect.height));
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    };
+    syncResize();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncResize) : null;
+    ro?.observe(host);
+    window.addEventListener('resize', syncResize);
+
+    const camPos = new THREE.Vector3(0, 120, 110);
+    const camLook = new THREE.Vector3(0, 0, 2);
+    const desiredPos = new THREE.Vector3();
+    const desiredLook = new THREE.Vector3();
+    let lastTime = performance.now();
+    let animId = null;
+
+    const findPointElevation = (wx, wy) => {
+      let bestIdx = 0;
+      let bestD2 = Infinity;
+      for (let i = 0; i < TRACK_POINTS.length; i += 2) {
+        const dx = TRACK_POINTS[i].x - wx;
+        const dy = TRACK_POINTS[i].y - wy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestIdx = i;
+        }
+      }
+      return getTCElevation(bestIdx / TRACK_POINTS.length);
+    };
+
+    const currTrailElevs = [];
+    let lastTrailFrame = -1;
+    let lastTrailLen = 0;
+    let lastBestTrailRef = null;
+
+    const writeTrailBuffer = (pts, elevs, target) => {
+      if (!pts || pts.length < 2) {
+        target.geo.setDrawRange(0, 0);
+        return;
+      }
+      const count = Math.min(pts.length, MAX_TRAIL_VERTS);
+      const start = pts.length - count;
+      for (let i = 0; i < count; i++) {
+        const p = pts[start + i];
+        const ey = elevs[start + i] ?? findPointElevation(p.x, p.y);
+        target.arr[i * 3] = (p.x - TC_CENTER_X) * TC_SCALE;
+        target.arr[i * 3 + 1] = ey + 0.09;
+        target.arr[i * 3 + 2] = (p.y - TC_CENTER_Y) * TC_SCALE;
+      }
+      target.geo.attributes.position.needsUpdate = true;
+      target.geo.setDrawRange(0, count);
+    };
+
+    const renderLoop = (now) => {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      const state = simState.current;
+      const z = Math.max(0.25, zoom.current || 1.0);
+      const follow = Boolean(followCar.current);
+
+      // Update 3D car position & orientation from exact simulation state
+      const heading = Math.atan2(state.trackTangent.y, state.trackTangent.x);
+      const [cx, cy, cz] = toTC3D(state.carX || 0, state.carY || 0, state.progress || 0);
+      f1Car.root.position.set(cx, cy, cz);
+
+      const dsSlope = 0.004 * TRACK_LENGTH_PX * TC_SCALE;
+      const pitch = -Math.atan2(
+        getTCElevation(state.progress + 0.002) - getTCElevation(state.progress - 0.002),
+        dsSlope
+      );
+      f1Car.root.rotation.y = Math.PI / 2 - heading;
+      f1Car.root.rotation.x = pitch;
+
+      // Front wheel steering & tire spin
+      const fwRot = -state.steerAngle * 0.4;
+      f1Car.frontWheelPivots.forEach((p) => { p.rotation.y = fwRot; });
+      const wheelSpin = (state.speed * TC_SCALE * dt) / (0.35 * 0.66);
+      f1Car.wheelMeshes.forEach((w) => { w.rotation.x += wheelSpin; });
+
+      // Brake light glow from actual brake output[3]
+      const brOut = state.outputs ? state.outputs[3] : 0;
+      brakeGlow.material.opacity = brOut > 0.1 ? Math.min(1, brOut * 1.8) : 0;
+
+      // Keep parallel trail elevation buffer synchronized in O(1) per frame
+      if (
+        state.trail.length < lastTrailLen ||
+        state.trail.length === 0 ||
+        (state.frame - lastTrailFrame > 1 && state.trail.length >= TRAIL_LENGTH)
+      ) {
+        currTrailElevs.length = 0;
+        for (let i = 0; i < state.trail.length; i++) {
+          currTrailElevs.push(findPointElevation(state.trail[i].x, state.trail[i].y));
+        }
+      } else if (state.frame !== lastTrailFrame && state.trail.length > 0) {
+        while (currTrailElevs.length < state.trail.length - 1) {
+          const idx = currTrailElevs.length;
+          currTrailElevs.push(findPointElevation(state.trail[idx].x, state.trail[idx].y));
+        }
+        currTrailElevs.push(cy);
+        while (currTrailElevs.length > state.trail.length) currTrailElevs.shift();
+      }
+      lastTrailFrame = state.frame;
+      lastTrailLen = state.trail.length;
+
+      writeTrailBuffer(state.trail, currTrailElevs, currTrailLine);
+
+      if (state.bestTrail !== lastBestTrailRef) {
+        lastBestTrailRef = state.bestTrail;
+        const bestElevs = (state.bestTrail || []).map((pt) => findPointElevation(pt.x, pt.y));
+        writeTrailBuffer(state.bestTrail, bestElevs, bestTrailLine);
+      }
+
+      // Update left/right boundary rays matching inputs[0] / inputs[1]
+      const dL = (state.inputs ? state.inputs[0] : 6) * TC_SCALE;
+      const dR = (state.inputs ? state.inputs[1] : 6) * TC_SCALE;
+      const nx = state.trackNormal.x;
+      const nz = state.trackNormal.y;
+      const ry = cy + 0.35;
+      rayArr[0] = cx; rayArr[1] = ry; rayArr[2] = cz;
+      rayArr[3] = cx + nx * dL; rayArr[4] = ry; rayArr[5] = cz + nz * dL;
+      rayArr[6] = cx; rayArr[7] = ry; rayArr[8] = cz;
+      rayArr[9] = cx - nx * dR; rayArr[10] = ry; rayArr[11] = cz - nz * dR;
+      rayGeo.attributes.position.needsUpdate = true;
+
+      // Camera positioning (Default: Elevated 3/4 Isometric 3D Engineering View)
+      const alpha = 1 - Math.exp(-8 * Math.max(dt, 0.001));
+      if (follow) {
+        const dirX = Math.cos(heading);
+        const dirZ = Math.sin(heading);
+        const distScale = 1 / Math.max(0.5, z);
+        desiredPos.set(
+          cx - dirX * 14 * distScale + nx * 5 * distScale,
+          cy + 9.5 * distScale,
+          cz - dirZ * 14 * distScale + nz * 5 * distScale
+        );
+        desiredLook.set(cx + dirX * 4, cy + 0.3, cz + dirZ * 4);
+      } else {
+        const aspect = camera.aspect || 1.5;
+        const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+        const baseFit = Math.max(68 / tanHalf, 96 / (tanHalf * aspect)) * 1.12;
+        const dist = baseFit / z;
+        if (camAngleRef.current === 'HIGH') {
+          desiredPos.set(0, dist * 0.96, dist * 0.24);
+        } else {
+          desiredPos.set(-dist * 0.22, dist * 0.66, dist * 0.68);
+        }
+        desiredLook.set(0, 0, 2);
+      }
+
+      camPos.lerp(desiredPos, alpha);
+      camLook.lerp(desiredLook, alpha);
+      camera.position.copy(camPos);
+      camera.lookAt(camLook);
+
+      renderer.render(scene, camera);
+      animId = requestAnimationFrame(renderLoop);
+    };
+
+    animId = requestAnimationFrame(renderLoop);
+    return () => {
+      if (animId) cancelAnimationFrame(animId);
+      ro?.disconnect();
+      window.removeEventListener('resize', syncResize);
+      disposeObjectTree(scene);
+      renderer.dispose();
+    };
   }, [simState, zoom, followCar]);
 
-  useEffect(function() {
-    var canvas = canvasRef.current;
-    if (!canvas) return;
-    var dpr = window.devicePixelRatio || 1;
-    var rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = rect.height * dpr;
-
-    animRef.current = requestAnimationFrame(draw);
-    return function() {
-      if (animRef.current) cancelAnimationFrame(animRef.current);
-    };
-  }, [draw]);
-
   return (
-    <canvas
-      ref={canvasRef}
-      style={{ width: '100%', height: '100%', display: 'block', background: '#040804' }}
-    />
+    <div ref={hostRef} style={{ width: '100%', height: '100%' }}>
+      <canvas ref={canvasRef} className="tc-canvas" />
+    </div>
   );
 }
 
 // ============================================================
-// NEURAL NETWORK SVG — Clean scientific visualization
+// F1 AUTONOMOUS DECISION NETWORK — Preserves exact 4->3->3->4 math
 // ============================================================
 function NeuralNetworkSVG({ inputs, outputs }) {
   var layers = [
@@ -504,10 +1024,10 @@ function NeuralNetworkSVG({ inputs, outputs }) {
     { name: 'OUTPUT', labels: ['Steer L', 'Steer R', 'Throttle', 'Brake'], count: 4 },
   ];
 
-  var W = 700;
-  var H = 300;
-  var padX = 130;
-  var padY = 36;
+  var W = 680;
+  var H = 310;
+  var padX = 122;
+  var padY = 44;
 
   var nodes = [];
   var maxOut = outputs ? Math.max.apply(null, outputs.concat([0.01])) : 1;
@@ -535,7 +1055,6 @@ function NeuralNetworkSVG({ inputs, outputs }) {
         activation = Math.min(1, Math.abs(value));
         if (value > 0.05 && Math.abs(value - maxOut) < 0.01) dominant = true;
       } else if (inputs && outputs) {
-        // Hidden: deterministic blend from inputs and outputs
         var iAvg = (Math.abs(inputs[0]) + Math.abs(inputs[1])) / TRACK_WIDTH;
         var sAvg = inputs[2] / MAX_SPEED;
         var oAvg = (Math.abs(outputs[0]) + Math.abs(outputs[1]) + outputs[2] + outputs[3]) / 2;
@@ -553,16 +1072,19 @@ function NeuralNetworkSVG({ inputs, outputs }) {
     src.forEach(function(s) {
       dst.forEach(function(d) {
         var w = s.activation * d.activation;
-        links.push({ x1: s.x, y1: s.y, x2: d.x, y2: d.y, weight: w });
+        links.push({ x1: s.x, y1: s.y, x2: d.x, y2: d.y, weight: w, dstIdx: d.idx, dstLayer: d.layer });
       });
     });
   }
 
-  function nodeColor(act, dom) {
-    if (dom) return 'rgb(0,240,120)';
-    var g = Math.floor(60 + act * 160);
-    var b = Math.floor(100 + act * 155);
-    return 'rgb(0,' + g + ',' + b + ')';
+  function nodeColor(n) {
+    if (n.layer === 3) {
+      if (n.idx === 3) return n.activation > 0.1 ? '#e10600' : '#475569'; // Brake: racing red
+      if (n.idx === 2) return n.dominant ? '#ffd100' : (n.activation > 0.1 ? '#00d97e' : '#475569'); // Throttle
+      return n.dominant ? '#ffd100' : (n.activation > 0.08 ? '#00a8ff' : '#334155'); // Steer L/R
+    }
+    var intensity = Math.min(1, n.activation);
+    return intensity > 0.35 ? '#00a8ff' : 'rgba(0, 168, 255, ' + (0.28 + intensity).toFixed(2) + ')';
   }
 
   function formatVal(node) {
@@ -571,108 +1093,158 @@ function NeuralNetworkSVG({ inputs, outputs }) {
       if (node.idx === 3) return node.value.toFixed(2) + ' rad';
       return node.value.toFixed(2) + ' m';
     }
-    return (Math.abs(node.value) * 100).toFixed(0) + '%';
+    if (node.layer === 3) {
+      return (Math.abs(node.value) * 100).toFixed(0) + '%';
+    }
+    return (node.activation * 100).toFixed(0) + '%';
   }
 
   return (
     <svg width="100%" height="100%" viewBox={'0 0 ' + W + ' ' + H} style={{ display: 'block' }}>
-      <defs>
-        <filter id="ng" x="-25%" y="-25%" width="150%" height="150%">
-          <feGaussianBlur stdDeviation="1.5" result="b" />
-          <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
-        </filter>
-      </defs>
+      <style>{'@keyframes tcFlow{from{stroke-dashoffset:20}to{stroke-dashoffset:0}}.tc-fl{animation:tcFlow .7s linear infinite}'}</style>
 
-      <style>{'@keyframes fd{from{stroke-dashoffset:18}to{stroke-dashoffset:0}}.fl{animation:fd .8s linear infinite}'}</style>
+      {/* Layer background columns */}
+      {layers.map(function(layer, i) {
+        var x = padX + (i / (layers.length - 1)) * (W - padX * 2);
+        return (
+          <g key={'col' + i}>
+            <rect x={x - 34} y={24} width={68} height={H - 36} rx={6} fill="rgba(5,10,22,0.5)" stroke="rgba(0,168,255,0.1)" />
+            <text x={x} y={16} fill="#00a8ff" fontSize="9.5" textAnchor="middle" fontFamily="monospace" letterSpacing="1.4" fontWeight="700">
+              {layer.name}
+            </text>
+          </g>
+        );
+      })}
 
+      {/* Passive synaptic scaffold */}
       {links.map(function(lk, i) {
         return React.createElement('line', {
           key: 'b' + i, x1: lk.x1, y1: lk.y1, x2: lk.x2, y2: lk.y2,
-          stroke: 'rgba(0,180,220,0.06)', strokeWidth: 1
+          stroke: 'rgba(148,163,184,0.12)', strokeWidth: 1
         });
       })}
 
-      {links.filter(function(lk) { return lk.weight > 0.12; }).map(function(lk, i) {
+      {/* Active signal propagation */}
+      {links.filter(function(lk) { return lk.weight > 0.1; }).map(function(lk, i) {
+        var strokeCol = lk.dstLayer === 3 && lk.dstIdx === 3
+          ? 'rgba(225,6,0,0.65)'
+          : lk.dstLayer === 3 && lk.weight > 0.45
+            ? 'rgba(255,209,0,0.75)'
+            : 'rgba(0,168,255,0.65)';
         return React.createElement('line', {
           key: 'f' + i, x1: lk.x1, y1: lk.y1, x2: lk.x2, y2: lk.y2,
-          stroke: 'rgba(0,180,220,0.5)', strokeWidth: Math.min(2.5, lk.weight * 3),
-          strokeDasharray: '3 7', className: 'fl',
-          opacity: Math.min(0.9, lk.weight * 1.5)
+          stroke: strokeCol, strokeWidth: Math.min(2.6, 0.9 + lk.weight * 2.2),
+          strokeDasharray: '4 6', className: 'tc-fl',
+          opacity: Math.min(0.95, 0.25 + lk.weight * 1.1)
         });
       })}
 
+      {/* Nodes */}
       {nodes.map(function(n, i) {
-        var r = 4 + n.activation * 5;
+        var r = 6 + n.activation * 4.5;
+        var fill = nodeColor(n);
         var elements = [];
 
         elements.push(React.createElement('circle', {
+          key: 'ring' + i, cx: n.x, cy: n.y, r: r + 3.5,
+          fill: 'none', stroke: fill, strokeWidth: n.dominant ? 1.5 : 0.7,
+          opacity: n.dominant ? 0.85 : 0.3
+        }));
+
+        elements.push(React.createElement('circle', {
           key: 'c' + i, cx: n.x, cy: n.y, r: r,
-          fill: nodeColor(n.activation, n.dominant),
-          filter: n.activation > 0.25 ? 'url(#ng)' : undefined,
-          opacity: n.activation > 0.08 ? 0.85 : 0.25
+          fill: fill, stroke: '#060b18', strokeWidth: 1.5
         }));
 
         if (n.layer === 0) {
           elements.push(React.createElement('text', {
-            key: 'tl' + i, x: n.x - 14, y: n.y - 3,
-            fill: n.activation > 0.3 ? '#bbb' : '#555',
-            fontSize: '9', textAnchor: 'end', fontFamily: 'monospace', fontWeight: '600'
+            key: 'tl' + i, x: n.x - 16, y: n.y - 2,
+            fill: '#e2e8f0', fontSize: '9.5', textAnchor: 'end', fontFamily: 'monospace', fontWeight: '700'
           }, n.label));
           elements.push(React.createElement('text', {
-            key: 'tv' + i, x: n.x - 14, y: n.y + 9,
-            fill: '#0099bb', fontSize: '8', textAnchor: 'end', fontFamily: 'monospace'
+            key: 'tv' + i, x: n.x - 16, y: n.y + 10,
+            fill: '#38bdf8', fontSize: '8.5', textAnchor: 'end', fontFamily: 'monospace'
           }, formatVal(n)));
-        } else if (n.layer === layers.length - 1) {
+        } else if (n.layer === 3) {
           elements.push(React.createElement('text', {
-            key: 'tl' + i, x: n.x + 14, y: n.y - 3,
-            fill: n.dominant ? '#00ee88' : (n.activation > 0.08 ? '#bbb' : '#555'),
-            fontSize: '9', textAnchor: 'start', fontFamily: 'monospace',
+            key: 'tl' + i, x: n.x + 16, y: n.y - 2,
+            fill: n.dominant ? '#ffd100' : (n.idx === 3 && n.activation > 0.1 ? '#ff4d4f' : '#cbd5e1'),
+            fontSize: '9.5', textAnchor: 'start', fontFamily: 'monospace',
             fontWeight: n.dominant ? '800' : '600'
           }, n.label));
           elements.push(React.createElement('text', {
-            key: 'tv' + i, x: n.x + 14, y: n.y + 9,
-            fill: n.dominant ? '#00ee88' : '#0099bb',
-            fontSize: '8', textAnchor: 'start', fontFamily: 'monospace'
+            key: 'tv' + i, x: n.x + 16, y: n.y + 10,
+            fill: n.dominant ? '#ffd100' : '#38bdf8',
+            fontSize: '8.5', textAnchor: 'start', fontFamily: 'monospace', fontWeight: '700'
           }, formatVal(n)));
         } else {
           elements.push(React.createElement('text', {
-            key: 'tl' + i, x: n.x, y: n.y + r + 11,
-            fill: '#555', fontSize: '7.5', textAnchor: 'middle', fontFamily: 'monospace'
+            key: 'tl' + i, x: n.x, y: n.y + r + 13,
+            fill: '#94a3b8', fontSize: '7.5', textAnchor: 'middle', fontFamily: 'monospace'
           }, n.label));
+          elements.push(React.createElement('text', {
+            key: 'tv' + i, x: n.x, y: n.y - r - 6,
+            fill: '#38bdf8', fontSize: '7.5', textAnchor: 'middle', fontFamily: 'monospace'
+          }, formatVal(n)));
         }
 
         return React.createElement('g', { key: 'g' + i }, elements);
-      })}
-
-      {layers.map(function(layer, i) {
-        var x = padX + (i / (layers.length - 1)) * (W - padX * 2);
-        return React.createElement('text', {
-          key: 'h' + i, x: x, y: 14, fill: '#0099bb', fontSize: '10',
-          textAnchor: 'middle', fontFamily: 'monospace', letterSpacing: '1.5', fontWeight: '700'
-        }, layer.name);
       })}
     </svg>
   );
 }
 
 // ============================================================
-// METRIC BOX
+// LIVE TELEMETRY SPARKLINE — Plots real simulation Speed & Reward
 // ============================================================
-function MetricBox(props) {
-  return (
-    <div style={{
-      background: 'rgba(0,0,0,0.6)', padding: '14px 18px',
-      borderRadius: '6px', borderLeft: '3px solid ' + (props.color || '#00aadd'),
-    }}>
-      <div style={{ fontSize: '0.65rem', color: '#777', fontFamily: 'monospace', letterSpacing: '1px', marginBottom: '4px' }}>
-        {props.label}
-      </div>
-      <div style={{ fontSize: '1.6rem', fontFamily: 'var(--font-display, monospace)', color: '#fff', lineHeight: 1 }}>
-        {props.value}
-        {props.unit && <span style={{ fontSize: '0.7rem', color: '#777', marginLeft: '3px' }}>{props.unit}</span>}
-      </div>
-    </div>
-  );
+function TelemetrySparkline({ history }) {
+  const canvasRef = useRef(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    const w = rect.width;
+    const h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+
+    if (!history || history.length < 2) {
+      ctx.restore();
+      return;
+    }
+
+    const drawSeries = (vals, minV, maxV, color) => {
+      const span = Math.max(1, maxV - minV);
+      ctx.beginPath();
+      vals.forEach((v, i) => {
+        const x = (i / (vals.length - 1)) * w;
+        const y = h - 4 - ((v - minV) / span) * (h - 10);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    };
+
+    const speeds = history.map((d) => d.speed);
+    const rewards = history.map((d) => d.reward);
+    const minR = Math.min(...rewards);
+    const maxR = Math.max(...rewards);
+
+    drawSeries(speeds, 0, MAX_SPEED, '#00a8ff');
+    drawSeries(rewards, minR, maxR, '#ffd100');
+    ctx.restore();
+  }, [history]);
+
+  return <canvas ref={canvasRef} style={{ width: '100%', height: '56px', display: 'block' }} />;
 }
 
 // ============================================================
@@ -699,22 +1271,21 @@ export default function TrainingCenter() {
   };
 
   var simState = useRef(initialState);
+  var telemetryHistoryRef = useRef([]);
 
-  var _ep = useState(1000);
-  var epoch = _ep[0]; var setEpoch = _ep[1];
-  var _z = useState(100);
-  var zoomDisplay = _z[0]; var setZoomDisplay = _z[1];
-  var _f = useState(false);
-  var followDisplay = _f[0]; var setFollowDisplay = _f[1];
+  const [epoch, setEpoch] = useState(1000);
+  const [zoomDisplay, setZoomDisplay] = useState(100);
+  const [followDisplay, setFollowDisplay] = useState(false);
+  const [camAngle, setCamAngle] = useState('ISO');
 
-  var _m = useState({
-    speed: 0, cte: 0, progress: 0, reward: 0, collisions: 0,
-    steerAngle: 0, curvature: 0, lapCount: 0,
-    inputs: [0, 0, 0, 0], outputs: [0, 0, 0, 0],
+  const [metrics, setMetrics] = useState({
+    speed: 20, cte: 0, progress: 0.08, reward: 0, collisions: 0,
+    steerAngle: 0, curvature: 0, lapCount: 0, frame: 0,
+    inputs: [6, 6, 20, 0], outputs: [0, 0, 0.5, 0],
+    history: [],
   });
-  var metrics = _m[0]; var setMetrics = _m[1];
 
-  // Simulation loop
+  // Simulation loop — PRESERVED UNCHANGED
   useEffect(function() {
     var running = true;
     var lastTime = performance.now();
@@ -725,12 +1296,9 @@ export default function TrainingCenter() {
         lastTime = now;
         var s = simState.current;
 
-        // Check for lap completion: store best trail
-        var prevProg = s.progress;
         s = simulationStep(s);
 
         if (s.lapCount > (simState.current.lapCount || 0)) {
-          // Lap completed - check if best
           if (s.reward > s.bestReward) {
             s.bestReward = s.reward;
             s.bestTrail = s.trail.slice();
@@ -739,15 +1307,19 @@ export default function TrainingCenter() {
 
         simState.current = s;
 
-        // Throttle React updates to ~15fps
         if (now - s.lastMetricUpdate > 66) {
           s.lastMetricUpdate = now;
+          const hist = telemetryHistoryRef.current;
+          hist.push({ speed: s.speed, reward: s.reward });
+          if (hist.length > 90) hist.shift();
+
           setMetrics({
             speed: s.speed, cte: s.cte, progress: s.progress,
             reward: s.reward, collisions: s.collisions,
             steerAngle: s.steerAngle, curvature: s.curvature,
-            lapCount: s.lapCount,
+            lapCount: s.lapCount, frame: s.frame,
             inputs: s.inputs.slice(), outputs: s.outputs.slice(),
+            history: hist.slice(),
           });
         }
       }
@@ -757,7 +1329,7 @@ export default function TrainingCenter() {
     return function() { running = false; };
   }, []);
 
-  // Epoch sync
+  // Epoch sync — PRESERVED UNCHANGED
   useEffect(function() {
     epochRef.current = epoch;
     simState.current.epoch = epoch;
@@ -767,9 +1339,10 @@ export default function TrainingCenter() {
     simState.current.frame = 0;
     simState.current.lastCollisionFrame = -100;
     simState.current.trail = [];
+    telemetryHistoryRef.current = [];
   }, [epoch]);
 
-  // Zoom mouse wheel handler
+  // Zoom mouse wheel handler — PRESERVED UNCHANGED
   var canvasContainerRef = useRef(null);
   useEffect(function() {
     var el = canvasContainerRef.current;
@@ -810,143 +1383,331 @@ export default function TrainingCenter() {
     { level: 3.0, label: '300%' },
   ];
 
-  var panelHeader = {
-    padding: '12px 18px',
-    borderBottom: '1px solid rgba(0,170,220,0.12)',
-    fontFamily: 'var(--font-display, monospace)',
-    color: '#0099bb', textTransform: 'uppercase',
-    letterSpacing: '2px', fontSize: '0.8rem',
-    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-  };
+  const sectorNum = metrics.progress < 0.413 && metrics.progress >= 0.08
+    ? 'S1'
+    : metrics.progress < 0.746 && metrics.progress >= 0.413
+      ? 'S2'
+      : 'S3';
+
+  const outSL = metrics.outputs[0] || 0;
+  const outSR = metrics.outputs[1] || 0;
+  const outTh = metrics.outputs[2] || 0;
+  const outBr = metrics.outputs[3] || 0;
+  const activeAction =
+    outBr > 0.25
+      ? 'BRAKING'
+      : outSL > 0.15
+        ? 'STEER LEFT'
+        : outSR > 0.15
+          ? 'STEER RIGHT'
+          : 'FULL THROTTLE';
+
+  const speedPct = Math.min(100, Math.max(0, (metrics.speed / MAX_SPEED) * 100));
+  const steerBarPct = Math.min(50, Math.abs(metrics.steerAngle) * 50);
 
   return (
-    <div style={{
-      width: '100%', minHeight: '100vh',
-      padding: '100px 24px 40px 24px',
-      background: 'var(--bg-primary, #0a0a0f)',
-      display: 'flex', flexDirection: 'column', gap: '20px',
-      position: 'relative', zIndex: 10,
-    }}>
+    <div className="tc-workstation">
+      {/* TOP ENGINEERING STATUS BAR */}
+      <div className="tc-panel tc-topbar">
+        <div className="tc-brand">
+          <div className="tc-kicker">NEURALDRIVE F1 · AUTONOMOUS TELEMETRY WORKSTATION</div>
+          <div className="tc-title">RACE ENGINEERING &amp; TRAINING CENTER</div>
+        </div>
+        <div className="tc-status-pills">
+          <span className="tc-pill tc-pill--green">
+            <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#00d97e', display: 'inline-block' }} />
+            SIM LIVE · FRAME #{metrics.frame}
+          </span>
+          <span className="tc-pill tc-pill--yellow">CHECKPOINT: EPOCH {epoch}</span>
+          <span className="tc-pill tc-pill--blue">
+            LAP {metrics.lapCount + 1} · {sectorNum} ({(metrics.progress * 100).toFixed(1)}%)
+          </span>
+          <span className="tc-pill" style={{ borderColor: activeAction === 'BRAKING' ? 'rgba(225,6,0,0.5)' : 'rgba(0,168,255,0.3)', color: activeAction === 'BRAKING' ? '#ff4d4f' : '#e2e8f0' }}>
+            DECISION: {activeAction}
+          </span>
+        </div>
+      </div>
 
-      {/* ROW 1: Track + Neural Network */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', minHeight: '440px' }}>
-
-        {/* Track */}
-        <div className="glass" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <div style={panelHeader}>
-            <span>Circuit Simulation</span>
-            <span style={{ fontSize: '0.65rem', color: '#00dd88', display: 'flex', alignItems: 'center', gap: '5px' }}>
-              <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#00dd88', display: 'inline-block' }}></span>
-              LIVE
-            </span>
+      {/* MAIN ROW: 3D CIRCUIT ANALYSIS + DECISION NETWORK */}
+      <div className="tc-main-grid">
+        {/* 3D CIRCUIT ANALYSIS */}
+        <div className="tc-panel" style={{ display: 'flex', flexDirection: 'column' }}>
+          <div className="tc-panel-head">
+            <div className="tc-panel-title">
+              <span className="tc-accent-dot" />
+              3D Circuit Engineering Analysis
+            </div>
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.66rem', color: '#94a3b8' }}>
+              TRACK WIDTH {TRACK_WIDTH}m · ZOOM {zoomDisplay}% · {followDisplay ? 'FOLLOWING CAR' : camAngle === 'ISO' ? '3D ISOMETRIC' : 'HIGH ANGLE'}
+            </div>
           </div>
-          {/* Zoom controls overlay */}
-          <div style={{ position: 'relative', flex: 1 }} ref={canvasContainerRef}>
-            <TrackCanvas simState={simState} zoom={zoomRef} followCar={followRef} />
-            {/* Zoom toolbar */}
-            <div style={{
-              position: 'absolute', top: '8px', right: '8px',
-              display: 'flex', flexDirection: 'column', gap: '3px', zIndex: 2,
-            }}>
+
+          <div className="tc-circuit-stage" ref={canvasContainerRef}>
+            <TrackCanvas simState={simState} zoom={zoomRef} followCar={followRef} camAngle={camAngle} />
+
+            {/* Camera Angle Presets */}
+            <div className="tc-cam-toolbar">
+              <button
+                className={`tc-ctrl-btn ${!followDisplay && camAngle === 'ISO' ? 'active' : ''}`}
+                onClick={() => {
+                  if (followRef.current) toggleFollow();
+                  setCamAngle('ISO');
+                }}
+              >
+                3D ISO
+              </button>
+              <button
+                className={`tc-ctrl-btn ${!followDisplay && camAngle === 'HIGH' ? 'active' : ''}`}
+                onClick={() => {
+                  if (followRef.current) toggleFollow();
+                  setCamAngle('HIGH');
+                }}
+              >
+                HIGH VIEW
+              </button>
+            </div>
+
+            {/* Preserved Zoom & Follow Controls */}
+            <div className="tc-zoom-toolbar">
               {zoomPresets.map(function(zp) {
                 var active = zoomDisplay === Math.round(zp.level * 100);
                 return (
-                  <button key={zp.label} onClick={function() { handleZoom(zp.level); }} style={{
-                    padding: '3px 8px', fontSize: '0.6rem', fontFamily: 'monospace',
-                    background: active ? 'rgba(0,170,220,0.2)' : 'rgba(0,0,0,0.6)',
-                    border: active ? '1px solid #0099bb' : '1px solid rgba(255,255,255,0.1)',
-                    borderRadius: '3px', color: active ? '#0099bb' : '#888',
-                    cursor: 'pointer',
-                  }}>
+                  <button
+                    key={zp.label}
+                    className={`tc-ctrl-btn ${active ? 'active' : ''}`}
+                    onClick={function() { handleZoom(zp.level); }}
+                  >
                     {zp.label}
                   </button>
                 );
               })}
-              <button onClick={toggleFollow} style={{
-                padding: '3px 8px', fontSize: '0.6rem', fontFamily: 'monospace', marginTop: '4px',
-                background: followDisplay ? 'rgba(0,220,130,0.15)' : 'rgba(0,0,0,0.6)',
-                border: followDisplay ? '1px solid #00dd88' : '1px solid rgba(255,255,255,0.1)',
-                borderRadius: '3px', color: followDisplay ? '#00dd88' : '#888',
-                cursor: 'pointer',
-              }}>
+              <button
+                className={`tc-ctrl-btn ${followDisplay ? 'follow-active' : ''}`}
+                style={{ marginTop: 4 }}
+                onClick={toggleFollow}
+              >
                 FOLLOW
               </button>
             </div>
-            {/* Zoom level indicator */}
-            <div style={{
-              position: 'absolute', bottom: '8px', left: '8px',
-              fontSize: '0.6rem', fontFamily: 'monospace', color: '#555',
-            }}>
-              {'ZOOM ' + zoomDisplay + '%'}
-            </div>
-            {/* Trail legend */}
-            <div style={{
-              position: 'absolute', bottom: '8px', right: '8px',
-              fontSize: '0.55rem', fontFamily: 'monospace', color: '#555',
-              display: 'flex', gap: '10px',
-            }}>
-              <span><span style={{ color: '#fff' }}>—</span> Current</span>
-              <span><span style={{ color: '#a050dc' }}>—</span> Best Lap</span>
-              <span><span style={{ color: '#00c8dc' }}>- -</span> Reference</span>
+
+            {/* Engineering Legend */}
+            <div className="tc-circuit-footer">
+              <div className="tc-legend">
+                <span><span style={{ color: '#00a8ff' }}>—</span> Reference Line</span>
+                <span><span style={{ color: '#e10600' }}>—</span> Current Trajectory</span>
+                <span><span style={{ color: '#ffd100' }}>—</span> Best Lap / Corners</span>
+              </div>
+              <div className="tc-legend">
+                <span>S1 · S2 · S3 SECTORS</span>
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Neural Network */}
-        <div className="glass" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <div style={panelHeader}>
-            <span>Decision Network</span>
+        {/* DECISION NETWORK */}
+        <div className="tc-panel" style={{ display: 'flex', flexDirection: 'column' }}>
+          <div className="tc-panel-head">
+            <div className="tc-panel-title">
+              <span className="tc-accent-dot" style={{ background: '#00a8ff' }} />
+              Autonomous Decision Network (4→3→3→4)
+            </div>
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.64rem', color: '#38bdf8' }}>
+              LIVE INFERENCE
+            </span>
           </div>
-          <div style={{ flex: 1, padding: '10px', display: 'flex', alignItems: 'center' }}>
-            <NeuralNetworkSVG inputs={metrics.inputs} outputs={metrics.outputs} />
+
+          <div className="tc-nn-body">
+            <div style={{ flex: 1, minHeight: 280 }}>
+              <NeuralNetworkSVG inputs={metrics.inputs} outputs={metrics.outputs} />
+            </div>
+
+            <div className="tc-nn-summary">
+              <div className="tc-nn-cell">
+                <div className="tc-metric-lbl">Dist L / R</div>
+                <div style={{ fontSize: '0.78rem', color: '#38bdf8', fontWeight: 700 }}>
+                  {metrics.inputs[0].toFixed(1)} / {metrics.inputs[1].toFixed(1)}m
+                </div>
+              </div>
+              <div className="tc-nn-cell">
+                <div className="tc-metric-lbl">Curvature</div>
+                <div style={{ fontSize: '0.78rem', color: '#ffd100', fontWeight: 700 }}>
+                  {metrics.curvature.toFixed(2)} rad
+                </div>
+              </div>
+              <div className="tc-nn-cell">
+                <div className="tc-metric-lbl">Throttle / Brake</div>
+                <div style={{ fontSize: '0.78rem', color: '#e2e8f0', fontWeight: 700 }}>
+                  {(outTh * 100).toFixed(0)}% / {(outBr * 100).toFixed(0)}%
+                </div>
+              </div>
+              <div className="tc-nn-cell">
+                <div className="tc-metric-lbl">Steer L / R</div>
+                <div style={{ fontSize: '0.78rem', color: '#00a8ff', fontWeight: 700 }}>
+                  {(outSL * 100).toFixed(0)}% / {(outSR * 100).toFixed(0)}%
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* ROW 2: Metrics + Epoch */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 0.7fr', gap: '20px' }}>
+      {/* LOWER ROW: F1 ENGINEERING TELEMETRY + MODEL CHECKPOINT */}
+      <div className="tc-lower-grid">
+        {/* Engineering Telemetry */}
+        <div className="tc-panel">
+          <div className="tc-panel-head">
+            <div className="tc-panel-title">
+              <span className="tc-accent-dot" style={{ background: '#ffd100' }} />
+              Vehicle Telemetry &amp; Performance Trace
+            </div>
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.64rem', color: '#94a3b8' }}>
+              LIVE SENSOR &amp; ACTUATOR CHANNELS
+            </span>
+          </div>
 
-        {/* Metrics */}
-        <div className="glass" style={{ padding: '20px' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
-            <MetricBox label="SPEED" value={metrics.speed.toFixed(1)} unit="km/h" color="#00aadd" />
-            <MetricBox label="CROSS TRACK ERROR" value={Math.abs(metrics.cte).toFixed(2)} unit="m" color="#ff9500" />
-            <MetricBox label="COLLISIONS" value={String(metrics.collisions)} color="#ff2d55" />
-            <MetricBox label="CUMULATIVE REWARD" value={metrics.reward.toFixed(0)} color="#af52de" />
-            <MetricBox label="LAP PROGRESS" value={(metrics.progress * 100).toFixed(1) + '%'} color="#00aadd" />
-            <MetricBox label="STEERING" value={metrics.steerAngle.toFixed(3)} color="#00dd88" />
+          <div className="tc-telemetry-body">
+            <div className="tc-telemetry-top">
+              {/* Speed Gauge */}
+              <div className="tc-speed-gauge">
+                <svg width="160" height="84" viewBox="0 0 160 84">
+                  <path d="M 18 74 A 62 62 0 0 1 142 74" fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth="8" strokeLinecap="round" />
+                  <path
+                    d="M 18 74 A 62 62 0 0 1 142 74"
+                    fill="none"
+                    stroke={metrics.speed > 150 ? '#ffd100' : '#00a8ff'}
+                    strokeWidth="8"
+                    strokeLinecap="round"
+                    strokeDasharray="195"
+                    strokeDashoffset={195 - (195 * speedPct) / 100}
+                  />
+                  <text x="80" y="58" textAnchor="middle" fill="#f8fafc" fontFamily="Orbitron, monospace" fontSize="22" fontWeight="800">
+                    {metrics.speed.toFixed(0)}
+                  </text>
+                  <text x="80" y="74" textAnchor="middle" fill="#94a3b8" fontFamily="monospace" fontSize="9">
+                    KM/H · MAX {MAX_SPEED}
+                  </text>
+                </svg>
+              </div>
+
+              {/* Throttle, Brake, Steering, Sensor Bars */}
+              <div className="tc-bars-panel">
+                <div className="tc-bar-row">
+                  <span style={{ color: '#00d97e' }}>THROTTLE</span>
+                  <div className="tc-bar-track">
+                    <div className="tc-bar-fill" style={{ width: `${(outTh * 100).toFixed(1)}%`, background: '#00d97e' }} />
+                  </div>
+                  <span style={{ textAlign: 'right', color: '#f8fafc' }}>{(outTh * 100).toFixed(0)}%</span>
+                </div>
+                <div className="tc-bar-row">
+                  <span style={{ color: '#e10600' }}>BRAKE</span>
+                  <div className="tc-bar-track">
+                    <div className="tc-bar-fill" style={{ width: `${(outBr * 100).toFixed(1)}%`, background: '#e10600' }} />
+                  </div>
+                  <span style={{ textAlign: 'right', color: '#f8fafc' }}>{(outBr * 100).toFixed(0)}%</span>
+                </div>
+                <div className="tc-bar-row">
+                  <span style={{ color: '#00a8ff' }}>STEER ANGLE</span>
+                  <div className="tc-bar-track">
+                    <div className="tc-steer-center" />
+                    <div
+                      className="tc-steer-fill"
+                      style={{
+                        left: metrics.steerAngle >= 0 ? '50%' : `${50 - steerBarPct}%`,
+                        width: `${steerBarPct}%`,
+                        background: '#ffd100',
+                      }}
+                    />
+                  </div>
+                  <span style={{ textAlign: 'right', color: '#ffd100' }}>{metrics.steerAngle.toFixed(3)}</span>
+                </div>
+                <div className="tc-bar-row">
+                  <span style={{ color: '#94a3b8' }}>TRACK LAT (CTE)</span>
+                  <div className="tc-bar-track">
+                    <div className="tc-steer-center" />
+                    <div
+                      className="tc-steer-fill"
+                      style={{
+                        left: metrics.cte >= 0 ? '50%' : `${50 - Math.min(50, (Math.abs(metrics.cte) / (TRACK_WIDTH / 2)) * 50)}%`,
+                        width: `${Math.min(50, (Math.abs(metrics.cte) / (TRACK_WIDTH / 2)) * 50)}%`,
+                        background: Math.abs(metrics.cte) > 4.5 ? '#e10600' : '#00a8ff',
+                      }}
+                    />
+                  </div>
+                  <span style={{ textAlign: 'right', color: '#cbd5e1' }}>{metrics.cte.toFixed(2)}m</span>
+                </div>
+              </div>
+            </div>
+
+            {/* 6 Core Telemetry Tiles */}
+            <div className="tc-metrics-strip">
+              <div className="tc-metric-tile" style={{ borderLeftColor: '#00a8ff' }}>
+                <div className="tc-metric-lbl">Speed</div>
+                <div className="tc-metric-val">{metrics.speed.toFixed(1)} <span style={{ fontSize: '0.62rem', color: '#94a3b8' }}>km/h</span></div>
+              </div>
+              <div className="tc-metric-tile" style={{ borderLeftColor: '#ffd100' }}>
+                <div className="tc-metric-lbl">Cross Track Err</div>
+                <div className="tc-metric-val">{Math.abs(metrics.cte).toFixed(2)} <span style={{ fontSize: '0.62rem', color: '#94a3b8' }}>m</span></div>
+              </div>
+              <div className="tc-metric-tile" style={{ borderLeftColor: '#e10600' }}>
+                <div className="tc-metric-lbl">Collisions</div>
+                <div className="tc-metric-val">{metrics.collisions}</div>
+              </div>
+              <div className="tc-metric-tile" style={{ borderLeftColor: '#00d97e' }}>
+                <div className="tc-metric-lbl">Reward</div>
+                <div className="tc-metric-val">{metrics.reward.toFixed(0)}</div>
+              </div>
+              <div className="tc-metric-tile" style={{ borderLeftColor: '#00a8ff' }}>
+                <div className="tc-metric-lbl">Lap Progress</div>
+                <div className="tc-metric-val">{(metrics.progress * 100).toFixed(1)}%</div>
+              </div>
+              <div className="tc-metric-tile" style={{ borderLeftColor: '#ffd100' }}>
+                <div className="tc-metric-lbl">Laps</div>
+                <div className="tc-metric-val">{metrics.lapCount}</div>
+              </div>
+            </div>
+
+            {/* Real-time Speed (Blue) & Reward (Yellow) Progression Sparkline */}
+            <div className="tc-sparkline-box">
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'var(--font-mono)', fontSize: '0.62rem', color: '#94a3b8' }}>
+                <span>LIVE SIMULATION TRACE (RECENT SAMPLES)</span>
+                <span>
+                  <span style={{ color: '#00a8ff' }}>— SPEED</span> &nbsp;
+                  <span style={{ color: '#ffd100' }}>— REWARD</span>
+                </span>
+              </div>
+              <TelemetrySparkline history={metrics.history} />
+            </div>
           </div>
         </div>
 
-        {/* Epoch Selector */}
-        <div className="glass" style={{ padding: '20px', display: 'flex', flexDirection: 'column' }}>
-          <div style={{
-            fontFamily: 'var(--font-display, monospace)', fontSize: '0.8rem',
-            color: '#0099bb', marginBottom: '12px', textTransform: 'uppercase', letterSpacing: '2px',
-          }}>
-            Model Checkpoint
+        {/* Model Checkpoint Selector — PRESERVED INTERACTION */}
+        <div className="tc-panel" style={{ display: 'flex', flexDirection: 'column' }}>
+          <div className="tc-panel-head">
+            <div className="tc-panel-title">
+              <span className="tc-accent-dot" style={{ background: '#00a8ff' }} />
+              Model Checkpoint
+            </div>
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.62rem', color: '#ffd100' }}>
+              EPOCH {epoch}
+            </span>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', flex: 1 }}>
+
+          <div className="tc-epoch-list">
             {epochOptions.map(function(opt) {
               var active = epoch === opt.value;
               return (
-                <button key={opt.value} onClick={function() { setEpoch(opt.value); }} style={{
-                  display: 'flex', alignItems: 'center', gap: '10px',
-                  padding: '12px 14px',
-                  background: active ? 'rgba(0,150,200,0.1)' : 'rgba(0,0,0,0.4)',
-                  border: active ? '1px solid #0099bb' : '1px solid rgba(255,255,255,0.06)',
-                  borderRadius: '5px', cursor: 'pointer', transition: 'all 0.2s',
-                  width: '100%', textAlign: 'left',
-                }}>
+                <button
+                  key={opt.value}
+                  className={`tc-epoch-btn ${active ? 'active' : ''}`}
+                  onClick={function() { setEpoch(opt.value); }}
+                >
                   <span style={{
-                    fontFamily: 'var(--font-display, monospace)', fontSize: '0.85rem',
-                    color: active ? '#0099bb' : '#ccc', minWidth: '80px',
+                    fontFamily: 'var(--font-display)', fontSize: '0.82rem', fontWeight: 700,
+                    color: active ? '#00a8ff' : '#e2e8f0',
                   }}>
                     {opt.label}
                   </span>
-                  <span style={{
-                    fontFamily: 'monospace', fontSize: '0.7rem', color: '#666', lineHeight: 1.3,
-                  }}>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.66rem', color: '#94a3b8', lineHeight: 1.35 }}>
                     {opt.desc}
                   </span>
                 </button>
